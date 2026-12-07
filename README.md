@@ -1,0 +1,147 @@
+# Santa 2026: The Elf Calculator — Clean-Room Multi-Engine C++20 & CUDA Solver Suite
+
+A 100% clean-room, from-scratch research and high-performance optimization stack for **Kaggle's Santa 2026 — The Elf Calculator**: synthesizing minimum-length straight-line arithmetic programs over `+`, `-`, `*`, `/` on a 48-register machine across 1,000 scored puzzles (`26,902` target integers up to $10^{18}$).
+
+Built with **C++20**, **CUDA (`sm_75`)**, **Python (OR-Tools CP-SAT, NumPy, SciPy, Weights & Biases)**, and orchestrated autonomously using **Factory Droid** multi-agent workflows across a local workstation (AMD FX-8350 + NVIDIA RTX 2070) and distributed Kaggle Cloud CPU/GPU fleets.
+
+> **Competition Compliance Note:** In accordance with Kaggle competition rules, competition datasets (`data/`), private solution stores (`store/`), live submission files (`submissions/`), and credentials (`.env`) are strictly excluded via `.gitignore`. This repository contains the complete clean-room solver source code, verifiers, unit tests, distributed batch orchestration tooling, and full engineering reports.
+
+---
+
+## Headline Results (1,000/1,000 Strictly Verified, 0 Errors)
+
+| Milestone | Scored 1,000 Ops | Ops / Target | Ratio vs Sample | `dev40_scored` (32p) | Key Engine / Breakthrough |
+|---|---:|---:|---:|---:|---|
+| Official Sample Baseline #0 | 1,490,379 | 55.400 | 1.0000× | 46,498 | Binary doubling baseline |
+| Clean-Room Baseline #1 | 177,089 | 6.583 | 0.1188× | 5,598 | `Constructor v1` + `RegSched` |
+| Wave 3 (`Triwalk v1` + `Struct v2`) | 156,957 | 5.834 | 0.1053× | 4,812 | Live Kaggle LB verified submission |
+| Wave 4 (CPU Family Pipelines) | 152,724 | 5.677 | 0.1025× | 4,672 | `Triwalk v2` + `BigBank-D2` |
+| Wave 5 (Algorithmic Engines) | 151,928 | 5.647 | 0.1019× | 4,630 | `BigBank v2` + `D3-MITM` + `StructSolver v3` |
+| Wave 6 (`Triwalk v3` + `CUDA D2 v5`) | 150,988 | 5.613 | 0.1013× | 4,567 | Move 5–7 DAG rewrites + RTX 2070 GPU `D2` oracle |
+| Wave 7 (Kaggle Fleet + `CUDA v6` + `Triwalk v4`) | **149,210** | **5.546** | **0.1001×** | **4,523** | 10-worker Kaggle CPU sweep (`-1,750`), Belady remat GPU rescue, Move 8–9 + ILS |
+
+**Total Reduction:** **`-1,341,169` ops (`-90.0%`)** vs official sample baseline, **`-27,879` ops (`-15.7%`)** vs Clean-Room Baseline #1.
+
+### Per-Family Breakdown at Clean-Room Head (`149,210` ops)
+
+| Puzzle Family | Puzzles | Targets | Total Ops | Ops / Target | Peak-48 Count | Primary Solvers |
+|---|---:|---:|---:|---:|---:|---|
+| `tiny` | 16 | 45 | 57 | 1.267 | 0 | Exact BFS / `Constructor` |
+| `multiplicative` | 229 | 6,058 | 21,499 | 3.549 | 0 | `StructSolver v3` (Steiner + bilinear) + `Triwalk` |
+| `shared` | 281 | 7,584 | 29,343 | 3.869 | 0 | `StructSolver v3` (continued-fraction hubs) + `Triwalk` |
+| `mixed` | 232 | 6,405 | 43,309 | 6.762 | 40 | `StructSolver v3` + `Triwalk v3/v4` + `CUDA D2 v6` |
+| `independent` | 242 | 6,809 | 55,013 | 8.079 | 111 | `BigBank v2` + `D3-MITM` + `CUDA D2 v6` + `Triwalk v4` |
+| **Total (`scored`)** | **1,000** | **26,902** | **149,210** | **5.546** | **151** | **All 1,000/1,000 strictly valid (`max_len=342/4096`)** |
+
+---
+
+## System Architecture
+
+```mermaid
+flowchart LR
+    P[Puzzles CSV] --> A[Taxonomy & Algebraic Analyzer]
+    A -->|shared / mult / mixed| S[StructSolver v3\nC++20]
+    A -->|independent / mixed| B[BigBank v2 & D3-MITM\nC++20]
+    S --> R[RegSched 48-Reg\n& Belady Remat]
+    B --> R
+    R --> T[Triwalk v4 DAG Optimizer\nC++20 / OpenMP]
+    T <--> G[CUDA D2 v6 GPU Engine\nRTX 2070 / 2x T4]
+    T --> K[Kaggle Distributed Fleet\nkaggle_ops/]
+    K --> V[Strict Verifier & Monotone Store\nsrc/store.py + src/eval_bench.py]
+    G --> V
+    V --> W[Weights & Biases Telemetry\nsrc/wandb_logger.py]
+```
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete technical deep dive into every subsystem.
+
+---
+
+## Solver Engines & Components
+
+| Component | Path | Language / Tech | Core Algorithms & Verified Scale |
+|---|---|---|---|
+| **Exact Verifier & Store** | `src/verifier.py`, `cpp/include/verifier.hpp`, `src/store.py`, `src/eval_bench.py` | Python + C++20 | Zero-tolerance 48-reg / $10^{18}$ / exact-div / $a>b$ verifier, monotone best-of store with atomic backups, W&B auto-logging |
+| **48-Register Scheduler** | `cpp/scheduler/`, `src/scheduler_cpsat.py` | C++20 + OR-Tools | Exact liveness analysis, multi-order minimum-peak-register scheduling, CP-SAT scheduling |
+| **Algebraic Structure Solver v3** | `cpp/struct_solver/` | C++20 | Continued-fraction latent rational hub recovery ($p/q$, $q \le 128$), 6-atom bilinear factor recovery, Steiner multiplicative DAGs, LNS pooling ([report](docs/reports/struct_v3_report.md)) |
+| **BigBank v2** | `cpp/bigbank/` | C++20 | Scale-stratified shared bank optimization, Depth-2 quotient/remainder & shifted-factor indexing (`47/47` unit tests, [report](docs/reports/bigbank_v2_report.md)) |
+| **D3-MITM** | `cpp/d3mitm/` | C++20 | Exact Depth-3 Meet-in-the-Middle tables + staged shifted Pollard-Rho factoring (`6,291/6,291` test checks, [report](docs/reports/d3mitm_v1_report.md)) |
+| **Triwalk v4** | `cpp/triwalk/` | C++20 / OpenMP | 9-move DAG local search: full-DAG shifted Pollard-Rho factor collapse (Move 5), peak-shedding (Move 6), `K=2..4` multi-target R&R (Moves 7 & 9), Birthday-Paradox Cross-Cone Intermediate Braiding (Move 8), diversity-gated neutral walk + bounded ILS (`132/132` unit tests, `-67%` `peak_live==48`, [report](docs/reports/triwalk_v4_report.md)) |
+| **CUDA D2 GPU Engine v6** | `cuda/d2_engine/` | CUDA C++ (`sm_75`) | 20M+ VRAM `D2` pair Bloom/hash oracle (`233M–404M` ops/s on RTX 2070, 92% GPU util, 3.1 GiB VRAM), exact SSA splice, liveness-windowed `K` pools, async CPU factoring / GPU `D2` overlap, bounded Belady rematerialization rescue, `--gpus 2` multi-GPU support (`13,916/13,916` unit tests, [report](docs/reports/cuda_v6_report.md)) |
+| **CP-SAT Recombiner** | `src/cpsat_recomb.py` | Python / OR-Tools | Multi-solution sub-DAG recombination with W&B logging |
+| **Kaggle Cloud Fleet** | `kaggle_ops/` | Python + Kaggle API | Clean-room private dataset packaging (strictly blocking data/secrets), stratified sharding, concurrency-capped multi-worker CPU & GPU orchestration (`10/10` workers zero-failure 60s sweep saved `-1,750` ops in 56.5 min wall, [setup guide](docs/setup/kaggle_compute.md)) |
+| **W&B Telemetry** | `src/wandb_logger.py` | Python / W&B | Automatic `.env` loading, zero secret leakage, auto-disabled during unit tests, wired across eval/store/CP-SAT (`15/15` Python tests passing) |
+
+---
+
+## Quickstart: Build & Verify All Engines
+
+### Prerequisites
+- Linux with `g++ >= 12` (`-std=c++20`), `make`
+- Optional GPU support: NVIDIA CUDA Toolkit (`nvcc`, tested on CUDA 13.5 + RTX 2070 `sm_75`)
+- Python 3.11+ (`python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt`)
+
+### 1. Build & Run All C++20 Unit Test Suites
+```bash
+make -C cpp/scheduler test
+make -C cpp/struct_solver test
+make -C cpp/bigbank test
+make -C cpp/d3mitm test
+make -C cpp/triwalk clean all test
+```
+
+### 2. Build & Run the CUDA D2 v6 GPU Test Suite (`13,916` Checks)
+```bash
+make -C cuda/d2_engine clean all test
+```
+
+### 3. Run Python Verification, Store, Kaggle Ops & W&B Unit Tests
+```bash
+python -m unittest discover -s tests -v
+python kaggle_ops/test_kaggle_ops.py
+```
+
+### 4. Evaluate a Candidate Submission Locally (Requires Kaggle `data/puzzles.csv`)
+Download the competition data into `data/` via `kaggle competitions download -c santa-2026 -p data`, then run:
+```bash
+python -m src.eval_bench --candidate path/to/candidate.csv --suite dev40_scored
+python -m src.eval_bench --candidate path/to/candidate.csv --suite scored
+```
+
+To enable Weights & Biases logging, copy `.env.example` to `.env` and populate `WANDB_API_KEY`, `WANDB_PROJECT`, and `WANDB_ENTITY`.
+
+---
+
+## Documentation & Engineering Reports
+
+Every algorithmic iteration in this project was validated with paired head-to-head benchmarks, strict zero-error verification, and written engineering reports:
+
+- **System & Methodology**
+  - [Architecture & Solver Pipeline](docs/ARCHITECTURE.md)
+  - [Benchmark Specification & `dev40` Suite](docs/benchmark_spec.md)
+  - [Full Experiment Log](docs/experiment_log.md)
+  - [48-Register Scheduler API & Benchmarks](docs/scheduler_api_and_benchmarks.md)
+  - [Puzzle Taxonomy & Algebraic Structure Findings](docs/research/structure_findings.md)
+  - [Kaggle Cloud Distributed Compute Runbook](docs/setup/kaggle_compute.md)
+- **Solver Reports (Chronological Progression)**
+  - [Constructor v1](docs/reports/constructor_v1_report.md)
+  - [StructSolver v2](docs/reports/struct_v2_report.md) · [StructSolver v3](docs/reports/struct_v3_report.md)
+  - [BigBank v1](docs/reports/bigbank_v1_report.md) · [BigBank v2](docs/reports/bigbank_v2_report.md)
+  - [D3-MITM v1](docs/reports/d3mitm_v1_report.md)
+  - [Triwalk v2](docs/reports/triwalk_v2_report.md) · [Triwalk v3](docs/reports/triwalk_v3_report.md) · [Triwalk v4](docs/reports/triwalk_v4_report.md)
+  - [CUDA D2 Engine (v1–v4)](docs/reports/cuda_d2_engine_report.md) · [CUDA D2 v5](docs/reports/cuda_v5_report.md) · [CUDA D2 v6](docs/reports/cuda_v6_report.md)
+
+---
+
+## Engineering Methodology (Factory Multi-Agent Orchestration)
+
+This repository was engineered through an autonomous research-and-implementation loop powered by **Factory Droid**:
+1. **Strict Clean-Room Discipline:** Every solver, number-theoretic primitive, GPU kernel, and verifier was written from scratch; external leaderboard scores were tracked solely as benchmark targets.
+2. **Paired Ablation Discipline:** Every new engine (`StructSolver v3`, `BigBank v2`, `D3-MITM`, `Triwalk v3/v4`, `CUDA D2 v5/v6`) was evaluated head-to-head against a bit-identical warm-start control on the stratified `dev40_scored` benchmark before scaling to the 1,000-puzzle fleet.
+3. **Hardware-Aware Concurrency:** Local CPU solver builds/sweeps, local RTX 2070 CUDA kernel development, and remote private Kaggle 10-worker CPU/GPU batches were scheduled concurrently with zero resource contention and monotone verification gates.
+4. **Zero-Regression Store:** All candidate outputs pass an independent strict Python verifier before monotone ingestion into the best-of store, automatically logging score deltas, family breakdowns, and peak-register histograms to Weights & Biases.
+
+---
+
+## License
+
+MIT License — see [LICENSE](LICENSE).

@@ -1,0 +1,52 @@
+# Competition data & live solutions (keep private per Kaggle rules)
+data/
+store/
+submissions/
+runs/
+benchmarks/scored_metadata.json
+*.zip
+
+# Secrets, virtual environments & local telemetry caches
+.env
+.venv/
+wandb/
+.claude/
+*kaggle.json
+*access_token*
+
+# Kaggle batch staging / generated artifacts
+kaggle_ops/staging/
+kaggle_ops/outputs/
+kaggle_ops/generated_kernels/
+kaggle_ops/*_state.json
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# C++ / CUDA build outputs & compiled binaries
+*.o
+*.so
+*.a
+*.out
+cpp/bigbank/bigbank
+cpp/bigbank/bigbank_v2
+cpp/bigbank/test_bigbank
+cpp/bigbank/test_bigbank_v2
+cpp/constructor/constructor
+cpp/d3mitm/d3mitm
+cpp/d3mitm/test_d3mitm
+cpp/scheduler/reg_sched_cli
+cpp/scheduler/test_reg_sched
+cpp/struct_solver/struct_solver
+cpp/struct_solver/test_struct_v3
+cpp/triwalk/triwalk
+cpp/triwalk/triwalk_cli
+cpp/triwalk/test_triwalk
+cpp/tests/test_verifier
+cuda/d2_engine/d2_engine
+cuda/d2_engine/test_d2_engine
+
+# Unfinished experimental prototypes
+cuda/bilinear_mitm/

@@ -1,0 +1,18 @@
+{
+  "id": "cataluna84/santa-2026-smoke-gpu",
+  "title": "Santa 2026 Smoke GPU",
+  "code_file": "smoke_gpu.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": false,
+  "machine_shape": "NvidiaRtxPro6000",
+  "dataset_sources": [],
+  "competition_sources": [
+    "santa-2026"
+  ],
+  "kernel_sources": [],
+  "model_sources": []
+}

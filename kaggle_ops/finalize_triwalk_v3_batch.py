@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Monotone-merge all 10 pulled Kaggle Triwalk v3 shard CSVs with peak_live tie-breaking."""
+
+from __future__ import annotations
+
+import csv
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from kaggle_ops.common import DEFAULT_OUTPUTS_DIR, WORKSPACE_ROOT, load_puzzle_ids
+from src.verifier import load_puzzles, verify_program
+
+csv.field_size_limit(16 * 1024 * 1024)
+
+BATCH_ID = "triwalk_v3_60s_scored"
+MANIFEST_PATH = DEFAULT_OUTPUTS_DIR / BATCH_ID / "batch_manifest.json"
+WARMSTART_CSV = WORKSPACE_ROOT / "submissions/cleanroom_wave6_current.csv"
+OUT_CSV = WORKSPACE_ROOT / "runs/triwalk/kaggle_v3_60s_scored.csv"
+SUMMARY_JSON = WORKSPACE_ROOT / "runs/triwalk/kaggle_v3_60s_merge_summary.json"
+
+
+def load_csv_map(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    with path.open("r", encoding="utf-8", newline="") as f:
+        r = csv.reader(f)
+        hdr = next(r, None)
+        if hdr != ["id", "program"]:
+            raise ValueError(f"Unexpected header in {path}: {hdr}")
+        for row in r:
+            if len(row) >= 2 and row[0].strip():
+                out[row[0].strip()] = row[1].strip()
+    return out
+
+
+def main() -> int:
+    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    batch_out_dir = Path(manifest["output_dir"])
+    warm_map = load_csv_map(WARMSTART_CSV)
+    scored_ids = load_puzzle_ids("scored")
+    puzzles = load_puzzles(WORKSPACE_ROOT / "data/puzzles.csv")
+    assert len(scored_ids) == 1000
+
+    meta = json.loads((WORKSPACE_ROOT / "benchmarks/scored_metadata.json").read_text(encoding="utf-8"))["puzzles"]
+
+    shard_rows: dict[str, str] = {}
+    shard_summaries = []
+    for w in manifest["workers"]:
+        si = int(w["shard_index"])
+        w_dir = batch_out_dir / f"worker_{si:02d}"
+        scsv = w_dir / f"shard_{si:02d}.csv"
+        if not scsv.is_file():
+            raise FileNotFoundError(f"Missing pulled shard CSV: {scsv}")
+        smap = load_csv_map(scsv)
+        if set(smap.keys()) != set(w["puzzle_ids"]):
+            raise ValueError(f"Shard {si:02d} IDs mismatch ({len(smap)} vs {len(w['puzzle_ids'])})")
+        for pid, prog in smap.items():
+            if pid in shard_rows:
+                raise ValueError(f"Duplicate puzzle ID across shards: {pid}")
+            shard_rows[pid] = prog
+        stats_p = w_dir / f"shard_{si:02d}_stats.json"
+        if stats_p.is_file():
+            st = json.loads(stats_p.read_text(encoding="utf-8"))
+            shard_summaries.append({
+                "shard": si,
+                "init": st.get("init_total_ops"),
+                "best": st.get("best_total_ops"),
+                "delta": st.get("delta_ops"),
+                "improved": st.get("improved_puzzles"),
+                "fallback": st.get("fallback_puzzles"),
+                "elapsed_sec": st.get("elapsed_sec"),
+                "triwalk_rc": st.get("triwalk_rc"),
+            })
+
+    assert set(shard_rows.keys()) == set(scored_ids), f"Merged count={len(shard_rows)}"
+
+    OUT_CSV.parent.mkdir(parents=True, exist_ok=True)
+    init_total = 0
+    merged_total = 0
+    improved_len = 0
+    tied_len_lower_peak = 0
+    tied_len_kept_warm = 0
+    regressed_blocked = 0
+    invalid_blocked = 0
+    warm_pk48 = 0
+    merged_pk48 = 0
+
+    drops = []
+    with OUT_CSV.open("w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["id", "program"])
+        for pid in scored_ids:
+            p = puzzles[pid]
+            w_prog = warm_map[pid]
+            c_prog = shard_rows[pid]
+            w_vr = verify_program(p, w_prog, program_json=w_prog, compute_diagnostics=True)
+            if not w_vr.valid:
+                raise RuntimeError(f"Warmstart invalid on {pid}: {w_vr.error}")
+            c_vr = verify_program(p, c_prog, program_json=c_prog, compute_diagnostics=True)
+
+            init_total += w_vr.length
+            if w_vr.peak_live_at_cap:
+                warm_pk48 += 1
+
+            if not c_vr.valid:
+                chosen = w_prog
+                chosen_vr = w_vr
+                invalid_blocked += 1
+            elif c_vr.length < w_vr.length:
+                chosen = c_prog
+                chosen_vr = c_vr
+                improved_len += 1
+                drops.append({
+                    "id": pid,
+                    "family": meta[pid]["predicted_family"],
+                    "ceiling_band": meta[pid]["ceiling_band"],
+                    "targets": len(set(p.targets)),
+                    "before_ops": w_vr.length,
+                    "after_ops": c_vr.length,
+                    "delta_ops": c_vr.length - w_vr.length,
+                    "before_peak": w_vr.peak_live_regs,
+                    "after_peak": c_vr.peak_live_regs,
+                })
+            elif c_vr.length == w_vr.length:
+                if c_vr.peak_live_regs < w_vr.peak_live_regs:
+                    chosen = c_prog
+                    chosen_vr = c_vr
+                    tied_len_lower_peak += 1
+                else:
+                    chosen = w_prog
+                    chosen_vr = w_vr
+                    tied_len_kept_warm += 1
+            else:
+                chosen = w_prog
+                chosen_vr = w_vr
+                regressed_blocked += 1
+
+            merged_total += chosen_vr.length
+            if chosen_vr.peak_live_at_cap:
+                merged_pk48 += 1
+            w.writerow([pid, chosen])
+
+    drops.sort(key=lambda d: (d["delta_ops"], -d["before_ops"], d["id"]))
+
+    summary = {
+        "out_csv": str(OUT_CSV),
+        "puzzles": len(scored_ids),
+        "init_total_ops": init_total,
+        "merged_total_ops": merged_total,
+        "delta_ops": merged_total - init_total,
+        "improved_len_puzzles": improved_len,
+        "tied_len_lower_peak_puzzles": tied_len_lower_peak,
+        "tied_len_kept_warm_puzzles": tied_len_kept_warm,
+        "regressed_blocked": regressed_blocked,
+        "invalid_blocked": invalid_blocked,
+        "warm_pk48": warm_pk48,
+        "merged_pk48": merged_pk48,
+        "pk48_delta": merged_pk48 - warm_pk48,
+        "top_15_drops": drops[:15],
+        "shards": shard_summaries,
+    }
+    SUMMARY_JSON.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

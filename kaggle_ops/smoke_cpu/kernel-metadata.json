@@ -1,0 +1,17 @@
+{
+  "id": "cataluna84/santa-2026-smoke-cpu",
+  "title": "Santa 2026 Smoke CPU",
+  "code_file": "smoke_cpu.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": false,
+  "enable_tpu": false,
+  "enable_internet": false,
+  "dataset_sources": [],
+  "competition_sources": [
+    "santa-2026"
+  ],
+  "kernel_sources": [],
+  "model_sources": []
+}
