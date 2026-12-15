@@ -20,6 +20,13 @@
 #include "recursive_hub_v2.hpp"
 #include "rational_hub_v3.hpp"
 #include "lns_pool.hpp"
+#include "offset_compress_v4.hpp"
+#include "multi_hub_v4.hpp"
+#include "bilinear_v4.hpp"
+#include "factor_tree_v4.hpp"
+#include "atom_dag_v5.hpp"
+#include "target_dag_v5.hpp"
+#include "warm_recombine_v5.hpp"
 
 namespace struct_solver {
 
@@ -76,11 +83,13 @@ inline size_t count_non_start(const std::vector<u64>& vals, const std::vector<u6
     return cnt;
 }
 
-inline std::vector<CompiledProgram> solve_puzzle_portfolio_topk(const santa2026::Puzzle& puzzle,
-                                                                double budget_ms = 500.0,
-                                                                u64 seed = 42,
-                                                                int top_k = 1,
-                                                                bool verbose = false) {
+inline std::vector<CompiledProgram> solve_puzzle_portfolio_topk(
+    const santa2026::Puzzle& puzzle,
+    double budget_ms = 500.0,
+    u64 seed = 42,
+    int top_k = 1,
+    bool verbose = false,
+    const std::vector<santa2026::Instruction>* init_prog = nullptr) {
     auto t0 = std::chrono::steady_clock::now();
     auto elapsed_ms = [&]() -> double {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -130,9 +139,79 @@ inline std::vector<CompiledProgram> solve_puzzle_portfolio_topk(const santa2026:
     bool has_any_mdl = (!hubs_full.empty() && hubs_full[0].mdl >= 10.0);
     bool has_strong_mdl = (!hubs_full.empty() && hubs_full[0].mdl >= 12.0);
 
-    // 2. StructSolver v3 Flagship: Rational-Ratio (p/q) + Bilinear Atom (up to 6 atoms) +
-    //    Multi-Level Latent Hub + Exact-Division Cluster Steiner DAG + Hard-Outlier Rescue!
-    //    Now ultra-fast (~30ms each via L1 prime sieve) so ALL strategies run with ZERO starvation!
+    // 2a-v5. StructSolver v5 Flagship: Multi-Scale Atom-DAG (8-28b atoms, deg-2/3 monomials,
+    //        prefix harvesting, unbounded smooth q) + Recursive Target & Rational-Ratio DAG!
+    if (targets.size() >= 3) {
+        {
+            ValuePool p_ad5(starts, limit);
+            if (solve_atom_dag_v5(p_ad5, tbl, targets, hubs_full, atoms_full, 12, 20, puzzle.registers, false)) {
+                register_pool("atom_dag_v5", "shared", p_ad5);
+            }
+        }
+        if (targets.size() >= 26 && elapsed_ms() < budget_ms * 0.40) {
+            ValuePool p_ad5t(starts, limit);
+            if (solve_atom_dag_v5(p_ad5t, tbl, targets, hubs_full, atoms_full, 7, 14, puzzle.registers, false)) {
+                register_pool("atom_dag_v5_tight", "shared", p_ad5t);
+            }
+        }
+        if (elapsed_ms() < budget_ms * 0.72) {
+            ValuePool p_ad5h(starts, limit);
+            if (solve_atom_dag_v5(p_ad5h, tbl, targets, hubs_full, atoms_full, 12, 20, puzzle.registers, true)) {
+                register_pool("atom_dag_v5_hubs", "shared", p_ad5h);
+            }
+        }
+        {
+            ValuePool p_td5(starts, limit);
+            solve_target_dag_v5(p_td5, tbl, targets, hubs_full, 10, 20, puzzle.registers, false);
+            register_pool("target_dag_v5", "mult", p_td5);
+        }
+        if (targets.size() >= 22 && elapsed_ms() < budget_ms * 0.78) {
+            ValuePool p_td5t(starts, limit);
+            solve_target_dag_v5(p_td5t, tbl, targets, hubs_full, 6, 18, puzzle.registers, true);
+            register_pool("target_dag_v5_tight", "mult", p_td5t);
+        }
+    }
+
+    // 2a. StructSolver v4 Flagship: Multi-Hub + Pre-Multiplication Perturbed-Hub (H + d_pre)*M + d_post +
+    //     Joint Cross-Hub Pooled Multiplier-Chain Steiner + DagOffsetBank Residual Compression!
+    if (targets.size() >= 4) {
+        {
+            ValuePool p_v4a(starts, limit);
+            solve_multi_hub_v4(p_v4a, tbl, targets, hubs_full, atoms_full, true, 14, 20, puzzle.registers);
+            register_pool("multi_hub_v4_atoms", "shared", p_v4a);
+        }
+        {
+            ValuePool p_v4(starts, limit);
+            solve_multi_hub_v4(p_v4, tbl, targets, hubs_full, atoms_full, false, 14, 20, puzzle.registers);
+            register_pool("multi_hub_v4", "shared", p_v4);
+        }
+        {
+            ValuePool p_bil(starts, limit);
+            if (solve_bilinear_hubs_v4(p_bil, tbl, targets, hubs_full, atoms_full, 10, 20, puzzle.registers, false)) {
+                register_pool("bilinear_v4", "shared", p_bil);
+            }
+        }
+        if (elapsed_ms() < budget_ms * 0.70) {
+            ValuePool p_bilh(starts, limit);
+            if (solve_bilinear_hubs_v4(p_bilh, tbl, targets, hubs_full, atoms_full, 10, 20, puzzle.registers, true)) {
+                register_pool("bilinear_v4_hubs", "shared", p_bilh);
+            }
+        }
+    }
+
+    // 2b. StructSolver v4 Smooth & Shifted-Smooth Factor-Tree Steiner Solver (p <= 16384 + Pollard-Rho + Exact-Div!)
+    {
+        ValuePool p_ft4(starts, limit);
+        solve_factor_tree_v4(p_ft4, tbl, targets, hubs_full, 28, 20, puzzle.registers, false);
+        register_pool("factor_tree_v4", "mult", p_ft4);
+    }
+    if (targets.size() >= 22 && elapsed_ms() < budget_ms * 0.80) {
+        ValuePool p_ft4t(starts, limit);
+        solve_factor_tree_v4(p_ft4t, tbl, targets, hubs_full, 16, 18, puzzle.registers, true);
+        register_pool("factor_tree_v4_tight", "mult", p_ft4t);
+    }
+
+    // 2c. StructSolver v3 Flagship (ALWAYS runs -> strict monotonic <= v3 guarantee!)
     if (targets.size() >= 4) {
         {
             ValuePool p_v3a(starts, limit);
@@ -203,6 +282,19 @@ inline std::vector<CompiledProgram> solve_puzzle_portfolio_topk(const santa2026:
             size_t ops2 = p2.non_start_count();
             if (ops2 < best_out_ops) { best_out_ops = ops2; best_out_pool = std::move(p2); }
         }
+        {
+            ValuePool p3(starts, limit);
+            if (solve_atom_dag_v5(p3, tbl, part.out_dom, hubs_out, atoms_out, 10, 18, puzzle.registers, false)) {
+                size_t ops3 = p3.non_start_count();
+                if (ops3 < best_out_ops) { best_out_ops = ops3; best_out_pool = std::move(p3); }
+            }
+        }
+        {
+            ValuePool p4(starts, limit);
+            solve_target_dag_v5(p4, tbl, part.out_dom, hubs_out, 8, 18, puzzle.registers, false);
+            size_t ops4 = p4.non_start_count();
+            if (ops4 < best_out_ops) { best_out_ops = ops4; best_out_pool = std::move(p4); }
+        }
 
         std::vector<u64> out_anchors;
         for (size_t hi = 0; hi < std::min<size_t>(hubs_out.size(), 3); ++hi) {
@@ -224,6 +316,13 @@ inline std::vector<CompiledProgram> solve_puzzle_portfolio_topk(const santa2026:
             ValuePool pm_a = best_out_pool;
             solve_targets_bank_beam(pm_a, tbl, rem_dom, 2, 16, 0, 0, 20, out_anchors, puzzle.registers, locked_cnt, true);
             register_pool("mixed_v3_tight", "mixed", pm_a);
+        }
+    }
+    // 4b. StructSolver v4 Hybrid Mixed Mode (auto-detects >= 4 structured targets inside mixed puzzles!)
+    if (targets.size() >= 8 && elapsed_ms() < budget_ms * 0.88) {
+        ValuePool pm4(starts, limit);
+        if (solve_mixed_v4(pm4, tbl, targets, 20, puzzle.registers)) {
+            register_pool("mixed_v4_core", "mixed", pm4);
         }
     }
 
@@ -303,6 +402,57 @@ inline std::vector<CompiledProgram> solve_puzzle_portfolio_topk(const santa2026:
         try_pair_union(idx_sh, idx_ml, "hybrid_shared_mult");
         try_pair_union(idx_sh, idx_mx, "hybrid_shared_mixed");
         try_pair_union(idx_sh, idx_bm, "hybrid_shared_beam");
+        // Also try atom_dag_v5 U target_dag_v5 specifically (complementary structural engines!)
+        int idx_ad5 = -1, idx_td5 = -1;
+        for (size_t i = 0; i < cands.size(); ++i) {
+            if (idx_ad5 < 0 && cands[i].name.rfind("atom_dag_v5", 0) == 0) idx_ad5 = static_cast<int>(i);
+            if (idx_td5 < 0 && cands[i].name.rfind("target_dag_v5", 0) == 0) idx_td5 = static_cast<int>(i);
+        }
+        try_pair_union(idx_ad5, idx_td5, "hybrid_atom_target_v5");
+    }
+
+    // 7b. StructSolver v5 Warm-Start Mixed-Family Recombiner & Hybrid Splicer (--init-csv)
+    CompiledProgram warm_baseline;
+    if (init_prog != nullptr && !init_prog->empty()) {
+        auto vr_init = santa2026::verify_program(puzzle, *init_prog, true);
+        if (vr_init.valid) {
+            warm_baseline.valid = true;
+            warm_baseline.ops = vr_init.length;
+            warm_baseline.peak_regs = vr_init.peak_live_regs;
+            warm_baseline.program = *init_prog;
+            warm_baseline.strategy = "warm_init";
+            ExecutedDag d_init = trace_program_dag(puzzle, *init_prog);
+            std::unordered_set<u64> wseen;
+            for (u64 v : d_init.vals) {
+                if (wseen.insert(v).second) warm_baseline.value_set.push_back(v);
+            }
+
+            // Collect up to 4 diverse cold candidates: best overall, best atom_dag_v5, best target_dag_v5, next best
+            std::vector<std::vector<u64>> top_cold;
+            std::unordered_set<size_t> picked_ci;
+            auto add_ci = [&](size_t ci) {
+                if (ci < cands.size() && picked_ci.insert(ci).second) {
+                    top_cold.push_back(cands[ci].pruned_vals);
+                }
+            };
+            if (!cands.empty()) add_ci(0);
+            for (size_t i = 0; i < cands.size(); ++i) {
+                if (cands[i].name.rfind("atom_dag_v5", 0) == 0) { add_ci(i); break; }
+            }
+            for (size_t i = 0; i < cands.size(); ++i) {
+                if (cands[i].name.rfind("target_dag_v5", 0) == 0) { add_ci(i); break; }
+            }
+            for (size_t i = 1; i < cands.size() && top_cold.size() < 4; ++i) {
+                add_ci(i);
+            }
+            auto warm_cands = generate_warm_recombine_candidates_v5(puzzle, *init_prog, tbl, top_cold);
+            for (auto& wc : warm_cands) {
+                cands.push_back({std::move(wc.name), "warm", std::move(wc.pruned_vals), wc.est_ops});
+            }
+            std::sort(cands.begin(), cands.end(), [](const PoolCandidate& a, const PoolCandidate& b) {
+                return a.est_ops < b.est_ops;
+            });
+        }
     }
 
     if (verbose) {
@@ -342,6 +492,10 @@ inline std::vector<CompiledProgram> solve_puzzle_portfolio_topk(const santa2026:
 
     std::vector<CompiledProgram> compiled;
     CompiledProgram best;
+    if (warm_baseline.valid) {
+        best = warm_baseline;
+        compiled.push_back(warm_baseline);
+    }
     std::unordered_set<std::string> compiled_buckets;
     size_t ok_cnt = 0;
     const size_t target_ok = static_cast<size_t>(std::max(3, top_k + 1));
@@ -377,11 +531,12 @@ inline std::vector<CompiledProgram> solve_puzzle_portfolio_topk(const santa2026:
         if (best.valid) compiled.push_back(best);
     }
 
-    // 8. Iterative Exclusive-Chain Value-Pool LNS Compression on the best program
-    //    (+ runner-up if within 4 ops and budget remains, preventing LNS variance regressions!)
+    // 8. Iterative Exclusive-Chain Value-Pool LNS + StructSolver v4 DagOffsetBank Polish!
     if (best.valid && targets.size() >= 4) {
-        double lns_budget = std::max(380.0, budget_ms - elapsed_ms());
-        compress_program_lns(puzzle, best, std::min(320.0, lns_budget), seed + 777, verbose);
+        double lns_budget = std::max(420.0, budget_ms - elapsed_ms());
+        polish_compiled_v4(puzzle, best, std::min(140.0, lns_budget * 0.35), seed + 555, verbose);
+        compress_program_lns(puzzle, best, std::min(320.0, lns_budget * 0.70), seed + 777, verbose);
+        polish_compiled_v4(puzzle, best, std::min(100.0, std::max(60.0, budget_ms - elapsed_ms())), seed + 888, verbose);
         compiled.push_back(best);
         if (compiled.size() >= 2 && elapsed_ms() < budget_ms * 0.92) {
             CompiledProgram runner_up;
@@ -428,11 +583,13 @@ inline std::vector<CompiledProgram> solve_puzzle_portfolio_topk(const santa2026:
     return out;
 }
 
-inline CompiledProgram solve_puzzle_portfolio(const santa2026::Puzzle& puzzle,
-                                              double budget_ms = 500.0,
-                                              u64 seed = 42,
-                                              bool verbose = false) {
-    auto res = solve_puzzle_portfolio_topk(puzzle, budget_ms, seed, 1, verbose);
+inline CompiledProgram solve_puzzle_portfolio(
+    const santa2026::Puzzle& puzzle,
+    double budget_ms = 500.0,
+    u64 seed = 42,
+    bool verbose = false,
+    const std::vector<santa2026::Instruction>* init_prog = nullptr) {
+    auto res = solve_puzzle_portfolio_topk(puzzle, budget_ms, seed, 1, verbose, init_prog);
     return res.empty() ? CompiledProgram{} : std::move(res[0]);
 }
 

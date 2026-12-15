@@ -36,6 +36,7 @@ struct CrossMergeOptions {
     bool enable_birthday_4node = true; // 4-node shared-diff / shared-sum collisions
     bool enable_dual_parent = true;    // 2-node midpoint & GCD common-parent merges
     bool enable_deep_probe = false;    // optional shifted-factor probe on top dual-parent pairs
+    bool enable_d2_local = true;       // compact D2_local witness hash over top small/high-fanout core
     int max_returned = 10;
     int max_s1_entries = 150000;
 };
@@ -220,14 +221,35 @@ inline std::vector<CrossMergeCandidate> find_cross_merge_candidates(
         }
     }
 
-    // 5. Build compact D2_cross cache over top 40 persistent core nodes (starts + earliest/high-fanout)
+    // 5. Build compact D2_local cache over top 48 small & high-fanout core nodes (<= 16,384 entries)
     cm_sc.d2_recs.clear();
-    cm_sc.D2_map.init(14000);
-    if (opts.max_s1_entries > 0) {
+    cm_sc.D2_map.init(16500);
+    if (opts.enable_d2_local && opts.max_s1_entries > 0) {
         std::vector<int> core_idx;
-        core_idx.reserve(44);
+        core_idx.reserve(52);
+        std::vector<uint8_t> in_core(static_cast<std::size_t>(N), 0);
+        auto add_core = [&](int idx) {
+            if (core_idx.size() < 48 && !in_core[static_cast<std::size_t>(idx)]) {
+                in_core[static_cast<std::size_t>(idx)] = 1;
+                core_idx.push_back(idx);
+            }
+        };
         for (int i = 0; i < N; ++i) {
-            if (dag.is_start[static_cast<std::size_t>(i)]) core_idx.push_back(i);
+            if (dag.is_start[static_cast<std::size_t>(i)]) add_core(i);
+        }
+        // Include smallest reached values (great additive/multiplicative constants!)
+        std::vector<int> by_val;
+        by_val.reserve(static_cast<std::size_t>(N));
+        for (int i = 0; i < N; ++i) {
+            if (dag.reached[static_cast<std::size_t>(i)] && !dag.is_start[static_cast<std::size_t>(i)]) {
+                by_val.push_back(i);
+            }
+        }
+        std::sort(by_val.begin(), by_val.end(), [&](int a, int b) {
+            return dag.vals[static_cast<std::size_t>(a)] < dag.vals[static_cast<std::size_t>(b)];
+        });
+        for (std::size_t i = 0; i < std::min<std::size_t>(16, by_val.size()); ++i) {
+            if (dag.vals[static_cast<std::size_t>(by_val[i])] <= 4096ULL) add_core(by_val[i]);
         }
         std::vector<std::pair<int, int>> ranked;
         ranked.reserve(static_cast<std::size_t>(N));
@@ -240,8 +262,8 @@ inline std::vector<CrossMergeCandidate> find_cross_merge_candidates(
             return a.first > b.first;
         });
         for (const auto& r : ranked) {
-            if (core_idx.size() >= 40) break;
-            core_idx.push_back(r.second);
+            if (core_idx.size() >= 48) break;
+            add_core(r.second);
         }
 
         // Collect small S1 values formed from core_idx
@@ -286,23 +308,31 @@ inline std::vector<CrossMergeCandidate> find_cross_merge_candidates(
         auto try_add_d2 = [&](uint64_t val, uint64_t s1_v, int ic) {
             if (val == 0ULL || val > L) return;
             if (cm_sc.K_map.contains(val) || cm_sc.S1_map.contains(val)) return;
-            if (cm_sc.d2_recs.size() >= 12000) return;
+            if (cm_sc.d2_recs.size() >= 16384) return;
             if (cm_sc.D2_map.insert_if_absent(val, static_cast<uint64_t>(cm_sc.d2_recs.size()))) {
                 cm_sc.d2_recs.push_back(cm_detail::D2CrossRec{s1_v, ic});
             }
         };
         for (uint64_t s1v : d2_seeds) {
+            if (cm_sc.d2_recs.size() >= 16384) break;
             if (s1v <= L - s1v) try_add_d2(s1v + s1v, s1v, -1);
             if (static_cast<u128>(s1v) * static_cast<u128>(s1v) <= static_cast<u128>(L)) {
                 try_add_d2(s1v * s1v, s1v, -1);
             }
+            const int tz_s1 = std::countr_zero(s1v);
             for (int ic : core_idx) {
+                if (cm_sc.d2_recs.size() >= 16384) break;
                 const uint64_t y = dag.vals[static_cast<std::size_t>(ic)];
                 if (s1v <= L - y) try_add_d2(s1v + y, s1v, ic);
                 if (s1v > y) try_add_d2(s1v - y, s1v, ic);
                 else if (y > s1v) try_add_d2(y - s1v, s1v, ic);
                 const u128 p = static_cast<u128>(s1v) * static_cast<u128>(y);
                 if (p <= static_cast<u128>(L)) try_add_d2(static_cast<uint64_t>(p), s1v, ic);
+                if (y >= 2ULL && y <= (s1v >> 1) && std::countr_zero(y) <= tz_s1 && (s1v % y) == 0ULL) {
+                    try_add_d2(s1v / y, s1v, ic);
+                } else if (s1v >= 2ULL && s1v <= (y >> 1) && tz_s1 <= std::countr_zero(y) && (y % s1v) == 0ULL) {
+                    try_add_d2(y / s1v, s1v, ic);
+                }
             }
         }
     }
@@ -412,17 +442,22 @@ inline std::vector<CrossMergeCandidate> find_cross_merge_candidates(
                 }
             }
 
-            // --- 8A/8B: u + v in K U S1 (v = s - u) ---
+            // --- 8A/8B: u + v in K U S1 U D2 (v = s - u) ---
             if (u <= L - v) {
                 const uint64_t sum = u + v;
                 if (lookup_K_safe(sum, fb)) {
                     consider_v({v}, span, 1);
                 } else if (c_v - 2 >= best_v_saving && lookup_S1_safe(sum, fb)) {
                     consider_v({sum, v}, span, 1);
+                } else if (c_v - 3 >= best_v_saving) {
+                    uint64_t s1_p = 0ULL;
+                    if (lookup_D2_safe(sum, fb, s1_p)) {
+                        consider_v({s1_p, sum, v}, span, 1);
+                    }
                 }
             }
 
-            // --- 8C: Multiplicative v ~= q * u +- rem (u < v, u >= 2) ---
+            // --- 8C: Multiplicative v ~= q * u +- rem (u < v, u >= 2) with D2_local ---
             if (u >= 2ULL && u < v) {
                 const uint64_t q0 = v / u;
                 const uint64_t qs[2] = {q0, q0 + 1ULL};
@@ -448,6 +483,13 @@ inline std::vector<CrossMergeCandidate> find_cross_merge_candidates(
                     } else if (lookup_S1_safe(q, fb)) {
                         q_ok = true;
                         q_prefix.push_back(q);
+                    } else if (c_v >= 4) {
+                        uint64_t q_s1p = 0ULL;
+                        if (lookup_D2_safe(q, fb, q_s1p)) {
+                            q_ok = true;
+                            q_prefix.push_back(q_s1p);
+                            q_prefix.push_back(q);
+                        }
                     }
                     if (!q_ok) continue;
 
@@ -467,6 +509,16 @@ inline std::vector<CrossMergeCandidate> find_cross_merge_candidates(
                         add.push_back(rem);
                         add.push_back(v);
                         consider_v(add, span, 2);
+                    } else if (c_v - (static_cast<int>(q_prefix.size()) + 4) >= best_v_saving) {
+                        uint64_t r_s1p = 0ULL;
+                        if (lookup_D2_safe(rem, fb, r_s1p)) {
+                            std::vector<uint64_t> add = q_prefix;
+                            add.push_back(prod);
+                            add.push_back(r_s1p);
+                            add.push_back(rem);
+                            add.push_back(v);
+                            consider_v(add, span, 2);
+                        }
                     }
                 }
             }

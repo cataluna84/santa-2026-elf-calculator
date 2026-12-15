@@ -54,6 +54,13 @@ struct PoolIndex {
     std::vector<D2Entry> D2_sorted;
     StampedU64Map D2_map;
 
+    // Move 12 (Triwalk v5): Lightweight open-addressed D2_local witness oracle (<= 16,384 entries)
+    // built lazily over top small + high-fanout K nodes; preserved across identical K hashes!
+    bool has_d2_local = false;
+    uint64_t K_base_hash = 0ULL;
+    uint64_t d2_local_hash = 0ULL;
+    StampedU64Map D2_local_map;
+
     static constexpr std::size_t kMaxIndexedK = 128;
 
     void clear_d2() noexcept {
@@ -61,6 +68,13 @@ struct PoolIndex {
         has_d2 = false;
         D2_sorted.clear();
         D2_map.clear();
+    }
+
+    void clear_d2_local() noexcept {
+        if (!has_d2_local) return;
+        has_d2_local = false;
+        d2_local_hash = 0ULL;
+        D2_local_map.clear();
     }
 
     void clear_overlay() noexcept {
@@ -84,6 +98,10 @@ struct PoolIndex {
         K_sorted = pool;
         std::sort(K_sorted.begin(), K_sorted.end());
         K_sorted.erase(std::unique(K_sorted.begin(), K_sorted.end()), K_sorted.end());
+        K_base_hash = compute_zobrist(K_sorted);
+        if (has_d2_local && d2_local_hash != K_base_hash) {
+            clear_d2_local();
+        }
 
         K_set.init(K_sorted.size() + 32);
         for (uint64_t v : K_sorted) K_set.insert(v);
@@ -455,9 +473,143 @@ struct PoolIndex {
         });
     }
 
+    // Build compact open-addressed D2_local witness hash table (~0.10-0.15 ms, <= 16,384 entries).
+    // Uses top 40..64 small & high-fanout K nodes; skipped automatically if K hash is unchanged!
+    void ensure_d2_local(
+        const std::vector<uint64_t>* priority_K = nullptr,
+        std::size_t max_entries = 16384) {
+        if (has_d2_local && d2_local_hash == K_base_hash) return;
+        has_d2_local = true;
+        d2_local_hash = K_base_hash;
+        if (K_sorted.empty() || max_entries == 0) {
+            D2_local_map.clear();
+            return;
+        }
+
+        // 1. Select up to 52 top small + high-fanout K nodes
+        constexpr std::size_t kMaxTopK = 52;
+        std::vector<uint64_t> K_top;
+        K_top.reserve(kMaxTopK);
+        StampedU64Set k_seen;
+        k_seen.init(128);
+        auto add_kt = [&](uint64_t w) {
+            if (w >= 1ULL && w <= value_limit && K_top.size() < kMaxTopK && k_seen.insert(w)) {
+                K_top.push_back(w);
+            }
+        };
+        const std::size_t n_sm = std::min<std::size_t>(24, K_sorted.size());
+        for (std::size_t i = 0; i < n_sm; ++i) add_kt(K_sorted[i]);
+        if (priority_K != nullptr) {
+            for (uint64_t pv : *priority_K) {
+                if (K_top.size() >= 44) break;
+                if (K_set.contains(pv)) add_kt(pv);
+            }
+        }
+        if (K_top.size() < kMaxTopK && K_sorted.size() > n_sm) {
+            const std::size_t rem = kMaxTopK - K_top.size();
+            const std::size_t step = std::max<std::size_t>(1, (K_sorted.size() - n_sm) / rem);
+            for (std::size_t i = n_sm; i < K_sorted.size() && K_top.size() < kMaxTopK; i += step) {
+                add_kt(K_sorted[i]);
+            }
+        }
+        std::sort(K_top.begin(), K_top.end());
+
+        // 2. Build compact S1_local from K_top x K_top (every u is guaranteed 1-op from K_base!)
+        constexpr std::size_t kMaxS1Local = 340;
+        std::vector<uint64_t> s1_cand;
+        s1_cand.reserve(2048);
+        StampedU64Set s1_seen;
+        s1_seen.init(2500);
+        auto add_s1l = [&](uint64_t z) {
+            if (z == 0ULL || z > value_limit) return;
+            if (K_set.contains(z)) return;
+            if (s1_seen.insert(z)) s1_cand.push_back(z);
+        };
+        if (has_starts && !K_set.contains(1ULL)) add_s1l(1ULL);
+        const std::size_t nt = K_top.size();
+        for (std::size_t i = 0; i < nt; ++i) {
+            const uint64_t x = K_top[i];
+            if (x <= value_limit - x) add_s1l(x + x);
+            if (static_cast<u128>(x) * static_cast<u128>(x) <= value_limit) add_s1l(x * x);
+            for (std::size_t j = i + 1; j < nt; ++j) {
+                const uint64_t y = K_top[j];
+                if (x <= value_limit - y) add_s1l(x + y);
+                add_s1l(y - x);
+                const u128 p = static_cast<u128>(x) * static_cast<u128>(y);
+                if (p <= value_limit) add_s1l(static_cast<uint64_t>(p));
+                if (x >= 2ULL && x <= (y >> 1) &&
+                    std::countr_zero(x) <= std::countr_zero(y) && (y % x) == 0ULL) {
+                    add_s1l(y / x);
+                }
+            }
+        }
+
+        // Keep smallest 180 + log-strided 160 values from s1_cand
+        std::sort(s1_cand.begin(), s1_cand.end());
+        std::vector<uint64_t> S1_local;
+        S1_local.reserve(kMaxS1Local);
+        const std::size_t take_sm = std::min<std::size_t>(180, s1_cand.size());
+        for (std::size_t i = 0; i < take_sm; ++i) S1_local.push_back(s1_cand[i]);
+        if (s1_cand.size() > take_sm) {
+            const std::size_t rem = kMaxS1Local - S1_local.size();
+            const std::size_t step = std::max<std::size_t>(1, (s1_cand.size() - take_sm) / rem);
+            for (std::size_t i = take_sm; i < s1_cand.size() && S1_local.size() < kMaxS1Local; i += step) {
+                S1_local.push_back(s1_cand[i]);
+            }
+        }
+
+        // 3. Populate open-addressed D2_local_map (<= max_entries, zero sort overhead!)
+        const std::size_t cap = std::min<std::size_t>(max_entries, 16384);
+        D2_local_map.init(cap + 64);
+
+        auto emit_d2l = [&](uint64_t z, uint64_t parent_u) {
+            if (D2_local_map.count >= cap) return;
+            if (z == 0ULL || z > value_limit) return;
+            if (K_set.contains(z) || S1_set.contains(z)) return;
+            D2_local_map.insert_if_absent(z, parent_u);
+        };
+
+        const std::size_t n_kw = std::min<std::size_t>(44, K_top.size());
+        for (uint64_t u : S1_local) {
+            if (D2_local_map.count >= cap) break;
+            if (u <= value_limit - u) emit_d2l(u + u, u);
+            if (static_cast<u128>(u) * static_cast<u128>(u) <= value_limit) emit_d2l(u * u, u);
+            const int tz_u = std::countr_zero(u);
+            bool add_ok = true;
+            bool mul_ok = true;
+            for (std::size_t j = 0; j < n_kw; ++j) {
+                if (D2_local_map.count >= cap) break;
+                const uint64_t w = K_top[j];
+                if (add_ok) {
+                    if (u <= value_limit - w) emit_d2l(u + w, u);
+                    else add_ok = false;
+                }
+                if (u > w) emit_d2l(u - w, u);
+                else if (w > u) emit_d2l(w - u, u);
+                if (mul_ok) {
+                    const u128 p = static_cast<u128>(u) * static_cast<u128>(w);
+                    if (p <= value_limit) emit_d2l(static_cast<uint64_t>(p), u);
+                    else mul_ok = false;
+                }
+                if (w >= 2ULL && w <= (u >> 1) && std::countr_zero(w) <= tz_u && (u % w) == 0ULL) {
+                    emit_d2l(u / w, u);
+                } else if (u >= 2ULL && u <= (w >> 1) && tz_u <= std::countr_zero(w) && (w % u) == 0ULL) {
+                    emit_d2l(w / u, u);
+                }
+            }
+        }
+    }
+
     bool in_D2(uint64_t v, uint64_t& out_parent_u) const noexcept {
         if (!has_d2 || in_K(v) || in_S1(v)) return false;
         return D2_map.find(v, out_parent_u);
+    }
+
+    bool in_D2_local(uint64_t v, uint64_t& out_parent_u) const noexcept {
+        if (in_K(v) || in_S1(v)) return false;
+        if (has_d2_local && D2_local_map.find(v, out_parent_u)) return true;
+        if (has_d2 && D2_map.find(v, out_parent_u)) return true;
+        return false;
     }
 
     int nearest_in_D2(uint64_t x, D2Entry out[6], int radius = 2) const noexcept {
@@ -515,6 +667,7 @@ struct RebuildOptions {
     bool full_layer3b = false;  // true only for dedicated cost-3 search
     bool enable_layer4 = true;
     bool enable_d2_mitm = true;
+    bool enable_d2_local = true;
     bool enable_beam = true;
     int beam_width = 14;
     int max_returned = 8;
@@ -1046,8 +1199,52 @@ inline std::vector<DerivationCandidate> rebuild_single_target(
             }
         });
     }
+    // Move 12: Direct O(1) D2_local 2-op check (catches pairs outside truncated S1_set!)
+    if (best_non_tabu_cost > 2 && opts.enable_d2_local && pi.has_d2_local) {
+        uint64_t u2 = 0ULL;
+        if (pi.in_D2_local(T, u2) && !(opts.strict_tabu && is_tabu_val(u2))) {
+            add_cand({u2, T});
+        }
+    }
     if (best_non_tabu_cost <= 2) return finalize_return();
     if (opts.max_cost < 3) return finalize_return();
+
+    // Move 12: Ultra-fast O(|K|) D2_local 3-op witness check (T = k +- d2, k * d2, d2 / k, k / d2)
+    if (opts.enable_d2_local && pi.has_d2_local) {
+        auto try_d2_3 = [&](uint64_t d2v) {
+            if (d2v == 0ULL || d2v > L || d2v == T) return;
+            if (opts.strict_tabu && is_tabu_val(d2v)) return;
+            uint64_t u2 = 0ULL;
+            if (pi.in_D2_local(d2v, u2) && !(opts.strict_tabu && is_tabu_val(u2))) {
+                add_cand({u2, d2v, T});
+            }
+        };
+        if ((T & 1ULL) == 0ULL) try_d2_3(T >> 1);
+        if (T >= 4ULL) {
+            const uint64_t sq = isqrt_u64(T);
+            if (sq * sq == T) try_d2_3(sq);
+        }
+        const uint64_t max_mul_k = L / T;
+        const uint64_t max_add_k = L - T;
+        const int tz_T = std::countr_zero(T);
+        int k_scanned = 0;
+        pi.for_each_K([&](uint64_t w) {
+            if (best_non_tabu_cost <= 3 || k_scanned >= 180) return;
+            ++k_scanned;
+            if (T > w) try_d2_3(T - w);
+            if (w <= max_add_k) try_d2_3(T + w);
+            if (w > T) try_d2_3(w - T);
+            if (w >= 2ULL && w <= (T >> 1) && std::countr_zero(w) <= tz_T && (T % w) == 0ULL) {
+                try_d2_3(T / w);
+            }
+            if (w >= (T << 1) && T <= (L >> 1) && tz_T <= std::countr_zero(w) && (w % T) == 0ULL) {
+                try_d2_3(w / T);
+            }
+            if (w >= 2ULL && w <= max_mul_k) {
+                try_d2_3(T * w);
+            }
+        });
+    }
 
     // ------------------------------------------------------------------------
     // Layer 3A: Fast Split-Range Symmetric MITM (T = x op y, x,y in S1)
@@ -1287,6 +1484,7 @@ inline std::vector<DerivationCandidate> rebuild_single_target(
     };
 
     const bool use_d2 = opts.enable_d2_mitm && pi.has_d2 && !pi.D2_sorted.empty();
+    const bool use_d2_hash = use_d2 || (opts.enable_d2_local && pi.has_d2_local);
 
     if (opts.enable_layer4) {
         // 4A: K * S1 + K * D2 nearest products + exact quotient q0, q0+1 checks
@@ -1313,7 +1511,7 @@ inline std::vector<DerivationCandidate> rebuild_single_target(
                     add_cand({b, p, r, T});
                 } else {
                     uint64_t ru = 0;
-                    if (use_d2 && opts.max_cost >= 5 && pi.in_D2(r, ru) && d2_allowed(ru, r)) {
+                    if (use_d2_hash && opts.max_cost >= 5 && pi.in_D2_local(r, ru) && d2_allowed(ru, r)) {
                         add_cand({b, p, ru, r, T});
                     } else if (r < (T >> 3)) {
                         push_residue(r, 2, {b, p, T});
@@ -1361,7 +1559,7 @@ inline std::vector<DerivationCandidate> rebuild_single_target(
                         }
                         ++exact_q_rK_checks;
                         uint64_t qu = 0;
-                        if (use_d2 && pi.in_D2(qv, qu) && d2_allowed(qu, qv)) {
+                        if (use_d2_hash && pi.in_D2_local(qv, qu) && d2_allowed(qu, qv)) {
                             add_cand({qu, qv, pv, T});
                         } else if (check_cost2_fast(pi, qv, tabu, opts.strict_tabu, qu)) {
                             add_cand({qu, qv, pv, T});
@@ -1403,7 +1601,7 @@ inline std::vector<DerivationCandidate> rebuild_single_target(
                         }
                         ++exact_q_rS1_checks;
                         uint64_t qu = 0;
-                        if (use_d2 && pi.in_D2(qv, qu) && d2_allowed(qu, qv)) {
+                        if (use_d2_hash && pi.in_D2_local(qv, qu) && d2_allowed(qu, qv)) {
                             add_cand({qu, qv, pv, rv, T});
                         } else if (check_cost2_fast(pi, qv, tabu, opts.strict_tabu, qu)) {
                             add_cand({qu, qv, pv, rv, T});
@@ -1610,7 +1808,7 @@ inline std::vector<DerivationCandidate> rebuild_single_target(
                                              pi.in_S1(rv) && !(opts.strict_tabu && is_tabu_val(rv));
                         if (r_in_K || r_in_S1) {
                             uint64_t qu = 0;
-                            if (use_d2 && pi.in_D2(qv, qu) && d2_allowed(qu, qv)) {
+                            if (use_d2_hash && pi.in_D2_local(qv, qu) && d2_allowed(qu, qv)) {
                                 if (r_in_K) add_cand({s1, qu, qv, pv, T});
                                 else add_cand({s1, qu, qv, pv, rv, T});
                                 return;
@@ -1645,10 +1843,10 @@ inline std::vector<DerivationCandidate> rebuild_single_target(
                                 if (r_in_K) push_residue(qv, 1, {s1, pv, T});
                                 else push_residue(qv, 2, {s1, rv, pv, T});
                             }
-                        } else if (use_d2 && opts.max_cost >= 6 && best_non_tabu_cost > 5 &&
+                        } else if (use_d2_hash && opts.max_cost >= 6 && best_non_tabu_cost > 5 &&
                                    pi.in_S1(qv) && !(opts.strict_tabu && is_tabu_val(qv))) {
                             uint64_t ru = 0;
-                            if (pi.in_D2(rv, ru) && d2_allowed(ru, rv)) {
+                            if (pi.in_D2_local(rv, ru) && d2_allowed(ru, rv)) {
                                 add_cand({s1, qv, pv, ru, rv, T});
                             }
                         }
@@ -2411,7 +2609,8 @@ inline MultiRebuildResult rebuild_multi_targets(
     bool allow_joint_hubs = true,
     int beam_width = 14,
     bool enable_beam = true,
-    bool enable_d2_mitm = true) {
+    bool enable_d2_mitm = true,
+    bool enable_d2_local = true) {
     MultiRebuildResult best;
     if (D.empty()) {
         best.ok = true;
@@ -2423,8 +2622,11 @@ inline MultiRebuildResult rebuild_multi_targets(
     } else {
         pi_base.clear_overlay();
     }
-
-    // Full implicit D2 + Cost-3/4 runs directly inside rebuild_single_target (zero D2 build cost!).
+    if (enable_d2_local && max_total_ops >= 2) {
+        pi_base.ensure_d2_local(nullptr, 16384);
+    } else if (!enable_d2_local) {
+        pi_base.clear_d2_local();
+    }
 
     // Single-target fast path
     if (D.size() == 1) {
@@ -2434,6 +2636,7 @@ inline MultiRebuildResult rebuild_multi_targets(
         ro.full_layer3b = (max_total_ops <= 3);
         ro.enable_layer4 = (max_total_ops >= 4);
         ro.enable_d2_mitm = enable_d2_mitm && (max_total_ops >= 4);
+        ro.enable_d2_local = enable_d2_local;
         ro.enable_beam = enable_beam && (max_total_ops >= 5);
         ro.beam_width = beam_width;
         ro.max_returned = 8;
@@ -2487,6 +2690,7 @@ inline MultiRebuildResult rebuild_multi_targets(
             ro.enable_layer4 = (ro.max_cost >= 4);
             // Keep multi-target moves blazing fast (~5-10x throughput): run deep D2 MITM on m==1 or compact pools!
             ro.enable_d2_mitm = enable_d2_mitm && (ro.max_cost >= 4) && (m == 1 || pi_base.K_sorted.size() <= 160);
+            ro.enable_d2_local = enable_d2_local;
             ro.enable_beam = enable_beam && (ro.max_cost >= 5) && (m <= 3);
             ro.beam_width = std::max(10, beam_width - 2);
             ro.max_returned = 4;

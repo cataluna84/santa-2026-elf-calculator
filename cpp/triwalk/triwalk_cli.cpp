@@ -26,6 +26,7 @@ static void print_usage(const char* argv0) {
         << "  --puzzles <csv[,csv2,...]>    Puzzle CSV path(s) (e.g. data/puzzles.csv,data/practice_puzzles.csv)\n"
         << "Optional I/O:\n"
         << "  --init <path>                 Initial programs CSV, dir of JSONs, or JSON mapping\n"
+        << "  --pool-csvs <p1[,p2,...]>     Extra parent CSVs/dirs for Move 11 memetic crossover\n"
         << "  --ids <path|list>             Filter IDs via dev40.json, text file, or comma list\n"
         << "  --out-dir <dir>               Output directory for per-puzzle JSONs + summary\n"
         << "  --out-csv <csv>               Output submission CSV (id,program)\n"
@@ -51,6 +52,11 @@ static void print_usage(const char* argv0) {
         << "  --no-cross-merge              Disable Move 8 cross-cone private intermediate merging\n"
         << "  --no-ils                      Disable diversity-gated neutral walk & bounded ILS kicks\n"
         << "  --no-rrk                      Disable Move 9 K=3..4 target joint R&R-K\n"
+        << "  --no-hub-insert               Disable Move 10 brand-new shared-hub insertion\n"
+        << "  --no-memetic                  Disable Move 11 multi-parent memetic DAG crossover\n"
+        << "  --no-d2-local                 Disable Move 12 compact D2_local witness hash\n"
+        << "  --no-peak48-decomp            Disable Move 12 peak-48 decompression tie-breaking\n"
+        << "  --no-backbone-rrk             Disable Move 13 deep K=4..6 shared-backbone R&R\n"
         << "  --soft-reg-cap <int>          Max soft-penalty registers (default: 50)\n"
         << "  --seed-only                   Emit initial seed + quench only (skip search)\n"
         << "  --cold-seed-only              Emit multi-scale cold-start seed only (skip search)\n"
@@ -61,6 +67,7 @@ static void print_usage(const char* argv0) {
 int main(int argc, char** argv) {
     std::string puzzles_arg;
     std::string init_path;
+    std::string pool_csvs_arg;
     std::string ids_arg;
     std::string out_dir;
     std::string out_csv;
@@ -81,6 +88,7 @@ int main(int argc, char** argv) {
 
         if (arg == "--puzzles") puzzles_arg = need_val(arg);
         else if (arg == "--init") init_path = need_val(arg);
+        else if (arg == "--pool-csvs") pool_csvs_arg = need_val(arg);
         else if (arg == "--ids") ids_arg = need_val(arg);
         else if (arg == "--out-dir") out_dir = need_val(arg);
         else if (arg == "--out-csv") out_csv = need_val(arg);
@@ -104,6 +112,11 @@ int main(int argc, char** argv) {
         else if (arg == "--no-cross-merge") cfg.enable_cross_merge = false;
         else if (arg == "--no-ils") cfg.enable_ils = false;
         else if (arg == "--no-rrk") cfg.enable_rrk = false;
+        else if (arg == "--no-hub-insert") cfg.enable_hub_insert = false;
+        else if (arg == "--no-memetic") cfg.enable_memetic = false;
+        else if (arg == "--no-d2-local") cfg.enable_d2_local = false;
+        else if (arg == "--no-peak48-decomp") cfg.enable_peak48_decomp = false;
+        else if (arg == "--no-backbone-rrk") cfg.enable_backbone_rrk = false;
         else if (arg == "--soft-reg-cap") cfg.soft_reg_cap = std::clamp(std::stoi(need_val(arg)), 48, 54);
         else if (arg == "--seed-only") cfg.seed_only = true;
         else if (arg == "--cold-seed-only") cfg.cold_seed_only = true;
@@ -198,6 +211,23 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Load optional --pool-csvs parent programs for Move 11 multi-parent memetic crossover
+    std::unordered_map<std::string, std::vector<std::vector<reg_sched::Instruction>>> pool_progs;
+    std::size_t pool_entries_loaded = 0;
+    if (!pool_csvs_arg.empty()) {
+        for (const auto& ppath : triwalk::split_comma_list(pool_csvs_arg)) {
+            std::unordered_map<std::string, std::vector<reg_sched::Instruction>> part;
+            if (!triwalk::load_init_programs(ppath, part, err)) {
+                std::cerr << "Error loading --pool-csvs: " << err << "\n";
+                return 1;
+            }
+            for (auto& [k, v] : part) {
+                pool_progs[k].push_back(std::move(v));
+                ++pool_entries_loaded;
+            }
+        }
+    }
+
     const int N = static_cast<int>(work_puzzles.size());
     if (N == 0) {
         std::cerr << "No puzzles to solve.\n";
@@ -229,8 +259,14 @@ int main(int argc, char** argv) {
                   << " cmerge=" << (cfg.enable_cross_merge ? 1 : 0)
                   << " ils=" << (cfg.enable_ils ? 1 : 0)
                   << " rrk=" << (cfg.enable_rrk ? 1 : 0)
+                  << " hins=" << (cfg.enable_hub_insert ? 1 : 0)
+                  << " mem=" << (cfg.enable_memetic ? 1 : 0)
+                  << " d2l=" << (cfg.enable_d2_local ? 1 : 0)
+                  << " pk48d=" << (cfg.enable_peak48_decomp ? 1 : 0)
+                  << " bbrr=" << (cfg.enable_backbone_rrk ? 1 : 0)
                   << " soft_reg=" << (cfg.enable_soft_reg ? cfg.soft_reg_cap : 48)
                   << " init_loaded=" << init_progs.size()
+                  << " pool_loaded=" << pool_entries_loaded
                   << (cfg.seed_only ? " [SEED-ONLY]" : "")
                   << "\n" << std::flush;
     }
@@ -257,7 +293,10 @@ int main(int argc, char** argv) {
         }
         uint64_t pseed = triwalk::splitmix64(cfg.seed ^ id_hash);
 
-        triwalk::SolveOutcome res = triwalk::solve_puzzle(pz, ip, cfg, pseed);
+        const std::vector<std::vector<reg_sched::Instruction>>* pp = nullptr;
+        auto pit = pool_progs.find(pz.id);
+        if (pit != pool_progs.end()) pp = &pit->second;
+        triwalk::SolveOutcome res = triwalk::solve_puzzle(pz, ip, cfg, pseed, pp);
 
         // Write per-puzzle JSON immediately if --out-dir is given
         if (!out_dir.empty() && res.stats.valid) {
@@ -318,6 +357,10 @@ int main(int argc, char** argv) {
     uint64_t tot_cm_tries = 0, tot_cm_acc = 0, tot_cm_imp = 0;
     uint64_t tot_ils_kicks = 0, tot_ils_acc = 0, tot_ils_imp = 0, tot_neutral_acc = 0;
     uint64_t tot_rrk_tries = 0, tot_rrk_acc = 0, tot_rrk_imp = 0;
+    uint64_t tot_hi_tries = 0, tot_hi_acc = 0, tot_hi_imp = 0;
+    uint64_t tot_mem_off = 0, tot_mem_acc = 0, tot_mem_imp = 0, tot_mem_won = 0;
+    uint64_t tot_pk48_dec = 0;
+    uint64_t tot_bb_tries = 0, tot_bb_acc = 0, tot_bb_imp = 0;
     uint64_t tot_soft_acc = 0, tot_splice = 0, tot_rescues = 0, tot_cold_won = 0;
 
     struct FamAgg {
@@ -363,6 +406,17 @@ int main(int argc, char** argv) {
         tot_rrk_tries += st.rrk_tries;
         tot_rrk_acc += st.rrk_accepts;
         tot_rrk_imp += st.rrk_improves;
+        tot_hi_tries += st.hub_insert_tries;
+        tot_hi_acc += st.hub_insert_accepts;
+        tot_hi_imp += st.hub_insert_improves;
+        tot_mem_off += st.memetic_offspring;
+        tot_mem_acc += st.memetic_accepts;
+        tot_mem_imp += st.memetic_improves;
+        if (st.memetic_won) ++tot_mem_won;
+        tot_pk48_dec += st.peak48_decomp_accepts;
+        tot_bb_tries += st.backbone_rrk_tries;
+        tot_bb_acc += st.backbone_rrk_accepts;
+        tot_bb_imp += st.backbone_rrk_improves;
         tot_swp_imp += st.sweep_improves;
         tot_soft_acc += st.soft_reg_accepts;
         tot_splice += st.splice_saves;
@@ -427,6 +481,17 @@ int main(int argc, char** argv) {
                 << "  \"rrk_tries\": " << tot_rrk_tries << ",\n"
                 << "  \"rrk_accepts\": " << tot_rrk_acc << ",\n"
                 << "  \"rrk_improves\": " << tot_rrk_imp << ",\n"
+                << "  \"hub_insert_tries\": " << tot_hi_tries << ",\n"
+                << "  \"hub_insert_accepts\": " << tot_hi_acc << ",\n"
+                << "  \"hub_insert_improves\": " << tot_hi_imp << ",\n"
+                << "  \"memetic_offspring\": " << tot_mem_off << ",\n"
+                << "  \"memetic_accepts\": " << tot_mem_acc << ",\n"
+                << "  \"memetic_improves\": " << tot_mem_imp << ",\n"
+                << "  \"memetic_won\": " << tot_mem_won << ",\n"
+                << "  \"peak48_decomp_accepts\": " << tot_pk48_dec << ",\n"
+                << "  \"backbone_rrk_tries\": " << tot_bb_tries << ",\n"
+                << "  \"backbone_rrk_accepts\": " << tot_bb_acc << ",\n"
+                << "  \"backbone_rrk_improves\": " << tot_bb_imp << ",\n"
                 << "  \"sweep_improves\": " << tot_swp_imp << ",\n"
                 << "  \"splice_saves\": " << tot_splice << ",\n"
                 << "  \"soft_reg_accepts\": " << tot_soft_acc << ",\n"
@@ -472,6 +537,10 @@ int main(int argc, char** argv) {
               << " rr2=" << tot_rr2_imp << "/" << tot_rr2_tries
               << " cmerge=" << tot_cm_imp << "(acc=" << tot_cm_acc << ")/" << tot_cm_tries
               << " rrk=" << tot_rrk_imp << "(acc=" << tot_rrk_acc << ")/" << tot_rrk_tries
+              << " hins=" << tot_hi_imp << "(acc=" << tot_hi_acc << ")/" << tot_hi_tries
+              << " mem=" << tot_mem_imp << "(acc=" << tot_mem_acc << ",off=" << tot_mem_off << ",won=" << tot_mem_won << ")"
+              << " pk48d=" << tot_pk48_dec
+              << " bbrr=" << tot_bb_imp << "(acc=" << tot_bb_acc << ")/" << tot_bb_tries
               << " ils=" << tot_ils_imp << "(acc=" << tot_ils_acc << ")/" << tot_ils_kicks
               << " neutral=" << tot_neutral_acc
               << " sweep=" << tot_swp_imp

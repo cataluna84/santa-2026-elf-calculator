@@ -893,36 +893,55 @@ def recombine_puzzle(
     val_lineage_freq: Dict[int, int] = defaultdict(int)
     orig_recipes_by_val: Dict[int, Set[Tuple[int, int, str]]] = defaultdict(set)
 
-    # Select up to max_lineages preserving cross-file AND cross-strategy diversity!
+    # Select up to max_lineages via quality-weighted Max-Min Jaccard diversity!
+    # Always keeps best_in first, then greedily adds genuinely distinct DAGs
+    # while penalizing wildly bloated lineages so the CP-SAT pool stays sharp.
     cap_lin = max(2, int(max_lineages))
     pooled_lineages: List[LineageInfo] = [best_in]
-    used_idx: Set[int] = {0}
-    seen_prefixes: Set[str] = {best_in.source.split(":")[0]}
-    seen_sources: Set[str] = {best_in.source}
-    # Pass 1: best from each distinct file prefix (e.g. store, struct_v2, constructor_v1)
-    for idx, li in enumerate(lineages):
-        if idx in used_idx or len(pooled_lineages) >= cap_lin:
-            continue
-        pref = li.source.split(":")[0]
-        if pref not in seen_prefixes:
-            seen_prefixes.add(pref)
-            seen_sources.add(li.source)
-            pooled_lineages.append(li)
-            used_idx.add(idx)
-    # Pass 2: best from each distinct strategy (e.g. rec_hub_v2, mult_steiner_v2, mixed_v2)
-    for idx, li in enumerate(lineages):
-        if idx in used_idx or len(pooled_lineages) >= cap_lin:
-            continue
-        if li.source not in seen_sources:
-            seen_sources.add(li.source)
-            pooled_lineages.append(li)
-            used_idx.add(idx)
-    # Pass 3: fill any remaining slots by length
-    for idx, li in enumerate(lineages):
-        if idx in used_idx or len(pooled_lineages) >= cap_lin:
-            continue
-        pooled_lineages.append(li)
-        used_idx.add(idx)
+    if len(lineages) <= cap_lin:
+        pooled_lineages = list(lineages)
+    else:
+        ns_sets: List[Set[int]] = [li.values - starts for li in lineages]
+        chosen_indices: List[int] = [0]
+        remaining: Set[int] = set(range(1, len(lineages)))
+        seen_prefixes: Set[str] = {best_in.source.split(":")[0]}
+        base_len = max(1, best_in.length)
+
+        def _jacc_dist(a: Set[int], b: Set[int]) -> float:
+            u = len(a | b)
+            return 1.0 - (len(a & b) / u) if u else 0.0
+
+        min_dist: Dict[int, float] = {
+            idx: _jacc_dist(ns_sets[idx], ns_sets[0]) for idx in remaining
+        }
+
+        while len(chosen_indices) < cap_lin and remaining:
+            best_idx = -1
+            best_score = -1.0
+            for idx in remaining:
+                d = min_dist[idx]
+                rel_excess = max(0.0, (lineages[idx].length - base_len) / base_len)
+                # Slight bonus for unseen solver lineage prefix
+                pref = lineages[idx].source.split(":")[0]
+                pref_bonus = 1.05 if pref not in seen_prefixes else 1.0
+                score = pref_bonus * d / (1.0 + 1.5 * rel_excess)
+                if score > best_score or (
+                    score == best_score and best_idx >= 0 and lineages[idx].length < lineages[best_idx].length
+                ):
+                    best_score = score
+                    best_idx = idx
+            if best_idx < 0:
+                break
+            chosen_indices.append(best_idx)
+            remaining.remove(best_idx)
+            seen_prefixes.add(lineages[best_idx].source.split(":")[0])
+            new_set = ns_sets[best_idx]
+            for idx in remaining:
+                d_new = _jacc_dist(ns_sets[idx], new_set)
+                if d_new < min_dist[idx]:
+                    min_dist[idx] = d_new
+
+        pooled_lineages = [lineages[idx] for idx in chosen_indices]
 
     val_hub_fanout: Dict[int, int] = defaultdict(int)
     for li in pooled_lineages:
@@ -1004,25 +1023,34 @@ def recombine_puzzle(
         if chosen_vals is None:
             break
 
-        # Only schedule if CP-SAT strictly improved (or matched with bridges/fewer unique values)
-        if obj_val >= best_len:
+        # Schedule if CP-SAT strictly improved, OR found a distinct equal-length crossed DAG
+        is_strict = obj_val < best_len
+        is_distinct_equal = (obj_val == best_len) and (set(chosen_vals) != best_in.values)
+        if not is_strict and not is_distinct_equal:
             break
 
+        max_acc = (best_len - 1) if is_strict else best_len
         prog, vr, sched_name = schedule_value_set_verified(
             puzzle,
             chosen_vals,
-            max_acceptable_len=best_len - 1,
+            max_acceptable_len=max_acc,
             sched_cli=sched_cli,
             use_cpsat_sched_fallback=use_cpsat_sched_fallback,
             cpsat_sched_time_sec=min(3.0, max(0.5, time_limit_sec * 0.5)),
             num_workers=num_workers,
         )
-        if prog is not None and vr is not None and vr.valid and vr.length < best_len:
+        if prog is not None and vr is not None and vr.valid and (
+            (is_strict and vr.length < best_len)
+            or (is_distinct_equal and vr.length <= best_len)
+        ):
             best_prog = prog
             best_len = vr.length
             best_peak = vr.peak_live_regs
-            best_sched = sched_name
+            best_sched = sched_name if is_strict else f"{sched_name}_equal_distinct"
             best_bridges_used = len(set(chosen_vals) & bridge_set)
+            break
+
+        if not is_strict:
             break
 
         # Chosen subset exceeded 48 registers -> add no-good cut and try next-best subset!
@@ -1351,6 +1379,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--ids", type=str, default="", help="Optional JSON file restricting puzzle IDs")
     parser.add_argument("--out-csv", type=str, default="", help="Output submission CSV path (id,program)")
     parser.add_argument("--out-report", type=str, default="", help="Optional JSON report path")
+    parser.add_argument(
+        "--checkpoint-jsonl",
+        type=str,
+        default="",
+        help="Optional per-puzzle JSONL checkpoint path for incremental save/resume",
+    )
     parser.add_argument("--bridges", action="store_true", help="Enable 1-step bridge-node augmentation")
     parser.add_argument("--max-bridges", type=int, default=48, help="Max bridge nodes injected per puzzle")
     parser.add_argument("--max-lineages", type=int, default=6, help="Max diverse lineages pooled per puzzle")
@@ -1405,42 +1439,155 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if pid not in puzzles:
             raise KeyError(f"Puzzle ID {pid} not found in loaded puzzle CSVs")
 
-    if jobs > 1 and len(id_order) > 1:
-        from concurrent.futures import ProcessPoolExecutor
+    ckpt_path = Path(args.checkpoint_jsonl) if args.checkpoint_jsonl else None
+    results_by_id: Dict[str, RecombResult] = {}
 
-        task_args = [
-            (
+    if ckpt_path and ckpt_path.exists():
+        with open(ckpt_path, "r", encoding="utf-8") as cf:
+            for line in cf:
+                line = line.strip()
+                if not line:
+                    continue
+                rec = json.loads(line)
+                pid_c = rec["id"]
+                if pid_c not in id_set:
+                    continue
+                results_by_id[pid_c] = RecombResult(
+                    puzzle_id=pid_c,
+                    valid=bool(rec["valid"]),
+                    num_lineages=int(rec["num_lineages"]),
+                    best_input_len=int(rec["best_input_len"]),
+                    best_input_source=str(rec["best_input_source"]),
+                    output_len=int(rec["output_len"]),
+                    delta=int(rec["delta"]),
+                    peak_live_regs=int(rec["peak_live_regs"]),
+                    pool_size=int(rec["pool_size"]),
+                    bridges_added=int(rec["bridges_added"]),
+                    bridges_used=int(rec["bridges_used"]),
+                    recipes_total=int(rec["recipes_total"]),
+                    cpsat_status=str(rec["cpsat_status"]),
+                    cpsat_non_start_lb=int(rec["cpsat_non_start_lb"]),
+                    cpsat_non_start_obj=int(rec["cpsat_non_start_obj"]),
+                    scheduler_used=str(rec["scheduler_used"]),
+                    nogood_rounds=int(rec["nogood_rounds"]),
+                    elapsed_sec=float(rec["elapsed_sec"]),
+                    program=rec["program"],
+                    error=str(rec.get("error", "")),
+                )
+
+    def _save_ckpt(res: RecombResult) -> None:
+        if not ckpt_path:
+            return
+        ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+        row = res.to_summary_dict()
+        row["program"] = res.program
+        with open(ckpt_path, "a", encoding="utf-8") as cf:
+            cf.write(json.dumps(row, separators=(",", ":")) + "\n")
+            cf.flush()
+
+    def _fallback_best_input(pid: str, reason: str) -> RecombResult:
+        puz = puzzles[pid]
+        cands = cand_map.get(pid, [])
+        best_li: Optional[LineageInfo] = None
+        for src_name, prog in cands:
+            info = extract_program_lineage(puz, prog, source=src_name)
+            if info is not None and (best_li is None or info.length < best_li.length):
+                best_li = info
+        if best_li is None:
+            raise RuntimeError(f"No valid fallback lineage for {pid}: {reason}")
+        return RecombResult(
+            puzzle_id=pid,
+            valid=True,
+            num_lineages=len(cands),
+            best_input_len=best_li.length,
+            best_input_source=best_li.source,
+            output_len=best_li.length,
+            delta=0,
+            peak_live_regs=best_li.peak_live_regs,
+            pool_size=len(best_li.values),
+            bridges_added=0,
+            bridges_used=0,
+            recipes_total=0,
+            cpsat_status=f"FALLBACK_{reason}",
+            cpsat_non_start_lb=0,
+            cpsat_non_start_obj=best_li.length,
+            scheduler_used="input_unchanged",
+            nogood_rounds=0,
+            elapsed_sec=0.0,
+            program=best_li.program,
+        )
+
+    pending_ids = [pid for pid in id_order if pid not in results_by_id]
+
+    if jobs > 1 and len(pending_ids) > 1:
+        import multiprocessing
+        from concurrent.futures import ProcessPoolExecutor, as_completed
+        from concurrent.futures.process import BrokenProcessPool
+
+        mp_ctx = multiprocessing.get_context("spawn")
+
+        def _make_task(pid: str, n_workers: int) -> Tuple[Any, ...]:
+            return (
                 puzzles[pid],
                 cand_map.get(pid, []),
                 args.bridges,
                 args.max_bridges,
                 args.max_lineages,
                 args.time_limit,
-                workers,
+                n_workers,
                 str(sched_cli),
                 not args.no_cpsat_sched,
             )
-            for pid in id_order
-        ]
-        with ProcessPoolExecutor(max_workers=jobs) as ex:
-            results = list(ex.map(_recomb_worker_unpack, task_args))
+
+        # Process in spawned mini-batches so any rare C++ worker abort loses at most 1 puzzle
+        chunk_sz = max(jobs * 8, 16)
+        idx_cursor = 0
+        while idx_cursor < len(pending_ids):
+            chunk = [pid for pid in pending_ids[idx_cursor : idx_cursor + chunk_sz] if pid not in results_by_id]
+            idx_cursor += chunk_sz
+            if not chunk:
+                continue
+            try:
+                with ProcessPoolExecutor(
+                    max_workers=jobs, mp_context=mp_ctx, max_tasks_per_child=16
+                ) as ex:
+                    fut_to_pid = {ex.submit(_recomb_worker_unpack, _make_task(pid, workers)): pid for pid in chunk}
+                    for fut in as_completed(fut_to_pid):
+                        pid_done = fut_to_pid[fut]
+                        res = fut.result()
+                        results_by_id[pid_done] = res
+                        _save_ckpt(res)
+            except BrokenProcessPool:
+                # Isolate remaining puzzles in this chunk one-by-one with workers=1 in fresh spawned process
+                for pid_rem in chunk:
+                    if pid_rem in results_by_id:
+                        continue
+                    try:
+                        with ProcessPoolExecutor(max_workers=1, mp_context=mp_ctx) as ex1:
+                            res = ex1.submit(_recomb_worker_unpack, _make_task(pid_rem, 1)).result()
+                    except Exception:
+                        res = _fallback_best_input(pid_rem, "WORKER_CRASH")
+                    results_by_id[pid_rem] = res
+                    _save_ckpt(res)
     else:
-        for pid in id_order:
+        for pid in pending_ids:
             puz = puzzles[pid]
             cands = cand_map.get(pid, [])
-            results.append(
-                recombine_puzzle(
-                    puz,
-                    cands,
-                    use_bridges=args.bridges,
-                    max_bridges=args.max_bridges,
-                    max_lineages=args.max_lineages,
-                    time_limit_sec=args.time_limit,
-                    num_workers=workers,
-                    sched_cli=sched_cli,
-                    use_cpsat_sched_fallback=not args.no_cpsat_sched,
-                )
+            res = recombine_puzzle(
+                puz,
+                cands,
+                use_bridges=args.bridges,
+                max_bridges=args.max_bridges,
+                max_lineages=args.max_lineages,
+                time_limit_sec=args.time_limit,
+                num_workers=workers,
+                sched_cli=sched_cli,
+                use_cpsat_sched_fallback=not args.no_cpsat_sched,
             )
+            results_by_id[pid] = res
+            _save_ckpt(res)
+
+    results = [results_by_id[pid] for pid in id_order]
 
     for pid, res in zip(id_order, results):
         if not res.valid:

@@ -18,20 +18,24 @@ Built with **C++20**, **CUDA (`sm_75`)**, **Python (OR-Tools CP-SAT, NumPy, SciP
 | Wave 4 (CPU Family Pipelines) | 152,724 | 5.677 | 0.1025× | 4,672 | `Triwalk v2` + `BigBank-D2` |
 | Wave 5 (Algorithmic Engines) | 151,928 | 5.647 | 0.1019× | 4,630 | `BigBank v2` + `D3-MITM` + `StructSolver v3` |
 | Wave 6 (`Triwalk v3` + `CUDA D2 v5`) | 150,988 | 5.613 | 0.1013× | 4,567 | Move 5–7 DAG rewrites + RTX 2070 GPU `D2` oracle |
-| Wave 7 (Kaggle Fleet + `CUDA v6` + `Triwalk v4`) | **149,210** | **5.546** | **0.1001×** | **4,523** | 10-worker Kaggle CPU sweep (`-1,750`), Belady remat GPU rescue, Move 8–9 + ILS |
+| Wave 7 (Kaggle Fleet + `CUDA v6` + `Triwalk v4`) | 149,210 | 5.546 | 0.1001× | 4,523 | 10-worker Kaggle CPU sweep (`-1,750`), Belady remat GPU rescue, Move 8–9 + ILS |
+| Waves 8–10 (`Triwalk v5` + `GPU-Synth v1` + `CP-SAT`) | 143,049 | 5.317 | 0.0960× | — | Memetic crossover, Peak-48 decompression, CUDA `GPU-Synth` (`<=55b`), offline OR-Tools |
+| Waves 11–13 (`GPU-Synth v2 60b` + `Rolling-Synth v3` + `Triwalk v6`) | 141,880 | 5.274 | 0.0952× | — | 60-bit scale-matched bilinear GPU oracle, 42–44-reg rolling pool, `Triwalk v6` (`shared+mult` `-403`) |
+| Waves 14–15 (`Rolling-Synth v3.1` + `CF-PairHub` + `TW6 IndMix397`) | 141,439 | 5.258 | 0.0949× | — | Live Kaggle LB verified `141,576` (`-15,381` vs prev), `shard-00` `-293`, `IndMix397` `-134` |
+| Waves 16–17 (`Triwalk v7/v8` Exact-`D2` + `Rolling-Synth v3.1 s1`) | **140,998** | **5.241** | **0.0946×** | — | Implicit zero-RAM `~103M` `D2(V_rem)` oracle (`Move 17/17B-rev/18`), `shard-01` `-235`, `TW7 474p` `-123` |
 
-**Total Reduction:** **`-1,341,169` ops (`-90.0%`)** vs official sample baseline, **`-27,879` ops (`-15.7%`)** vs Clean-Room Baseline #1.
+**Total Reduction:** **`-1,349,381` ops (`-90.5%`)** vs official sample baseline, **`-36,091` ops (`-20.4%`)** vs Clean-Room Baseline #1, **`-15,959` ops** vs Wave 3 live submission (`141,576` verified live on Kaggle LB, ref `59877013`).
 
-### Per-Family Breakdown at Clean-Room Head (`149,210` ops)
+### Per-Family Breakdown at Clean-Room Head (`140,998` ops)
 
 | Puzzle Family | Puzzles | Targets | Total Ops | Ops / Target | Peak-48 Count | Primary Solvers |
 |---|---:|---:|---:|---:|---:|---|
 | `tiny` | 16 | 45 | 57 | 1.267 | 0 | Exact BFS / `Constructor` |
-| `multiplicative` | 229 | 6,058 | 21,499 | 3.549 | 0 | `StructSolver v3` (Steiner + bilinear) + `Triwalk` |
-| `shared` | 281 | 7,584 | 29,343 | 3.869 | 0 | `StructSolver v3` (continued-fraction hubs) + `Triwalk` |
-| `mixed` | 232 | 6,405 | 43,309 | 6.762 | 40 | `StructSolver v3` + `Triwalk v3/v4` + `CUDA D2 v6` |
-| `independent` | 242 | 6,809 | 55,013 | 8.079 | 111 | `BigBank v2` + `D3-MITM` + `CUDA D2 v6` + `Triwalk v4` |
-| **Total (`scored`)** | **1,000** | **26,902** | **149,210** | **5.546** | **151** | **All 1,000/1,000 strictly valid (`max_len=342/4096`)** |
+| `multiplicative` | 229 | 6,058 | 21,113 | 3.485 | 0 | `StructSolver v3–v6` + `Triwalk v6` + `CP-SAT` |
+| `shared` | 281 | 7,584 | 28,453 | 3.751 | 0 | `StructSolver v3–v6` + `Triwalk v6` + `CP-SAT` |
+| `mixed` | 232 | 6,405 | 40,874 | 6.382 | 6 | `GPU-Synth v1/v2` + `Rolling-Synth v3` + `Triwalk v6–v8` |
+| `independent` | 242 | 6,809 | 50,501 | 7.417 | 47 | `GPU-Synth v1/v2` + `Rolling-Synth v3` + `Triwalk v7/v8` |
+| **Total (`scored`)** | **1,000** | **26,902** | **140,998** | **5.241** | **53** | **All 1,000/1,000 strictly valid (`max_len=317/4096`, `max_bytes=4,570`)** |
 
 ---
 
@@ -69,6 +73,10 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete technical deep
 | **CUDA D2 GPU Engine v6** | `cuda/d2_engine/` | CUDA C++ (`sm_75`) | 20M+ VRAM `D2` pair Bloom/hash oracle (`233M–404M` ops/s on RTX 2070, 92% GPU util, 3.1 GiB VRAM), exact SSA splice, liveness-windowed `K` pools, async CPU factoring / GPU `D2` overlap, bounded Belady rematerialization rescue, `--gpus 2` multi-GPU support (`13,916/13,916` unit tests, [report](docs/reports/cuda_v6_report.md)) |
 | **CP-SAT Recombiner** | `src/cpsat_recomb.py` | Python / OR-Tools | Multi-solution sub-DAG recombination with W&B logging |
 | **Kaggle Cloud Fleet** | `kaggle_ops/` | Python + Kaggle API | Clean-room private dataset packaging (strictly blocking data/secrets), stratified sharding, concurrency-capped multi-worker CPU & GPU orchestration (`10/10` workers zero-failure 60s sweep saved `-1,750` ops in 56.5 min wall, [setup guide](docs/setup/kaggle_compute.md)) |
+| **GPU-Synth v1 & v2 (60b)** | `cuda/gpu_synth/`, `cuda/gpu_synth_v2/` | CUDA C++20 (`sm_75`) | Multi-tier evolutionary bank synthesis + 60-bit scale-matched bilinear quotient-residue GPU oracle (`T = q*x ± r`), 4 GiB blocked Bloom filter, watchdog-safe chunking |
+| **Rolling-Synth v3 & v4 Hyper-MITM** | `cuda/rolling_synth/`, `cuda/rolling_synth_v4/` | CUDA C++20 (`sm_75`) | 42–44-register rolling live-pool GPU synthesizer (`peak_live <= 47`); v4 adds 6 GiB Bloom, full streaming 7-op `D3 ± D3` / `D3 * D3`, 4M-entry `D3` buffer + streaming 8-op `D4 ± D3`, and warm-prefix checkpoint resynthesis |
+| **Triwalk v5 / v6 / v7 / v8** | `cpp/triwalk/`, `cpp/triwalk_v6/`, `cpp/triwalk_v7/`, `cpp/triwalk_v8/` | C++20 / pthreads | Memetic crossover (Move 11), Peak-48 decompression (Move 12), `Off1×Off1` 3-op MITM / internal LLL / mid-tree R&R (v6), **Implicit Zero-RAM Exact-`D2(V_rem)` Bilinear Oracle** (`Move 17/17B-rev/17D` over `~103M` values in `~1.5 µs`) + 2-target CF shared-hub rebuild (`Move 18`), `222/222` ASan+UBSan passing |
+| **Research Prototypes** | `cpp/struct_solver_v6/`, `cpp/cf_pairhub/`, `cpp/horner_mitm/` | C++20 | Euclidean/LLL algebraic hubs (v6), recursive 2-level continued-fraction pair-hub synthesizer (`CF-PairHub`), and multi-stage backward Horner MITM (`Horner-MITM`) — all ASan+UBSan verified with matched causal controls |
 | **W&B Telemetry** | `src/wandb_logger.py` | Python / W&B | Automatic `.env` loading, zero secret leakage, auto-disabled during unit tests, wired across eval/store/CP-SAT (`15/15` Python tests passing) |
 
 ---

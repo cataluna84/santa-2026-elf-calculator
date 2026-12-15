@@ -5,7 +5,9 @@
 
 #include "cross_merge.hpp"
 #include "factor_collapse.hpp"
+#include "hub_insert.hpp"
 #include "io.hpp"
+#include "memetic_cross.hpp"
 #include "rebuilder.hpp"
 #include "seeder.hpp"
 #include "value_set.hpp"
@@ -50,6 +52,11 @@ struct EngineConfig {
     bool enable_cross_merge = true;
     bool enable_ils = true;
     bool enable_rrk = true;
+    bool enable_hub_insert = true;
+    bool enable_memetic = true;
+    bool enable_d2_local = true;
+    bool enable_peak48_decomp = true;
+    bool enable_backbone_rrk = true;
     int soft_reg_cap = 50;
     double soft_reg_lambda = 1.5;
     bool seed_only = false;
@@ -102,12 +109,23 @@ struct SolveStats {
     uint64_t rrk_tries = 0;
     uint64_t rrk_accepts = 0;
     uint64_t rrk_improves = 0;
+    uint64_t hub_insert_tries = 0;
+    uint64_t hub_insert_accepts = 0;
+    uint64_t hub_insert_improves = 0;
+    uint64_t memetic_offspring = 0;
+    uint64_t memetic_accepts = 0;
+    uint64_t memetic_improves = 0;
+    uint64_t peak48_decomp_accepts = 0;
+    uint64_t backbone_rrk_tries = 0;
+    uint64_t backbone_rrk_accepts = 0;
+    uint64_t backbone_rrk_improves = 0;
     uint64_t sweep_improves = 0;
     uint64_t soft_reg_accepts = 0;
     uint64_t splice_saves = 0;
     uint64_t thorough_rescues = 0;
     bool used_init = false;
     bool cold_seed_won = false;
+    bool memetic_won = false;
     bool valid = false;
     std::string error;
 };
@@ -215,6 +233,58 @@ inline int sorted_sym_diff_count(const std::vector<uint64_t>& a, const std::vect
     }
     diff += static_cast<int>((a.size() - i) + (b.size() - j));
     return diff;
+}
+
+// Move 12 (Triwalk v5): Exact backward-liveness Peak-48 Decompression profile (< 1 us per schedule!)
+struct PeakProfile {
+    int peak_live = 0;
+    int near_peak_steps = 0;  // steps with live_width >= num_registers - 1 (i.e. >= 47)
+    int at_peak_steps = 0;    // steps with live_width >= num_registers (i.e. >= 48)
+};
+
+inline PeakProfile compute_peak_profile(
+    const PuzzleContext& ctx,
+    const std::vector<reg_sched::Instruction>& prog) noexcept {
+    PeakProfile prof;
+    const int n_ops = static_cast<int>(prog.size());
+    if (n_ops == 0) return prof;
+    const int near_thr = ctx.num_registers - 1;
+    const int peak_thr = ctx.num_registers;
+
+    uint64_t live_after = 0ULL;
+    for (int t = n_ops - 1; t >= 0; --t) {
+        const auto& ins = prog[static_cast<std::size_t>(t)];
+        if (ins.i >= 64 || ins.j >= 64 || ins.d >= 64) {
+            return PeakProfile{ctx.num_registers + 1, n_ops, n_ops};
+        }
+        const uint64_t bi = 1ULL << ins.i;
+        const uint64_t bj = 1ULL << ins.j;
+        const uint64_t bd = 1ULL << ins.d;
+        const int write_w = std::popcount(live_after | bd);
+        live_after = (live_after & ~bd) | bi | bj;
+        const int before_w = std::popcount(live_after);
+        const int step_w = std::max(write_w, before_w);
+        if (step_w > prof.peak_live) prof.peak_live = step_w;
+        if (step_w >= near_thr) ++prof.near_peak_steps;
+        if (step_w >= peak_thr) ++prof.at_peak_steps;
+    }
+    return prof;
+}
+
+// Lexicographic (len, peak_live, near_peak_steps, at_peak_steps) comparison at peak >= num_regs - 1
+inline bool is_peak_lex_better(
+    int len_a,
+    const PeakProfile& pa,
+    int len_b,
+    const PeakProfile& pb,
+    int num_regs) noexcept {
+    if (len_a != len_b) return len_a < len_b;
+    if (pa.peak_live != pb.peak_live) return pa.peak_live < pb.peak_live;
+    if (pa.peak_live >= num_regs - 1) {
+        if (pa.near_peak_steps != pb.near_peak_steps) return pa.near_peak_steps < pb.near_peak_steps;
+        if (pa.at_peak_steps != pb.at_peak_steps) return pa.at_peak_steps < pb.at_peak_steps;
+    }
+    return false;
 }
 
 // Fast order-preserving linear-scan splice scheduler (~30-80 us).
@@ -796,9 +866,21 @@ inline reg_sched::ScheduleResult schedule_candidate(
                        splice_res.num_instructions <= best_len;
 
     if (tres_ok && sp_ok) {
-        if (tres.num_instructions < splice_res.num_instructions ||
-            (tres.num_instructions == splice_res.num_instructions &&
-             tres.peak_registers <= splice_res.peak_registers)) {
+        bool pick_tres = (tres.num_instructions < splice_res.num_instructions) ||
+                         (tres.num_instructions == splice_res.num_instructions &&
+                          tres.peak_registers < splice_res.peak_registers);
+        if (!pick_tres && tres.num_instructions == splice_res.num_instructions &&
+            tres.peak_registers == splice_res.peak_registers) {
+            if (tres.peak_registers >= ctx.num_registers - 1) {
+                const PeakProfile tp = compute_peak_profile(ctx, tres.program);
+                const PeakProfile sp = compute_peak_profile(ctx, splice_res.program);
+                pick_tres = !is_peak_lex_better(
+                    splice_res.num_instructions, sp, tres.num_instructions, tp, ctx.num_registers);
+            } else {
+                pick_tres = true;
+            }
+        }
+        if (pick_tres) {
             ++thorough_rescues;
             return tres;
         }
@@ -1197,6 +1279,7 @@ struct IslandResult {
     reg_sched::ScheduleResult best_sched;
     int best_len = std::numeric_limits<int>::max();
     int best_peak = 999;
+    PeakProfile best_peak_prof;
     SolveStats stats;
     std::vector<LineageRecord> lineages;
 };
@@ -1209,7 +1292,8 @@ inline IslandResult run_triwalk_island(
     const EngineConfig& cfg,
     int island_id,
     double time_budget_sec,
-    uint64_t island_seed) {
+    uint64_t island_seed,
+    const std::vector<TracedParent>* extra_parents = nullptr) {
     auto t0 = SteadyClock::now();
     FastRng rng(island_seed);
     ClosureScratch sc;
@@ -1219,12 +1303,17 @@ inline IslandResult run_triwalk_island(
     uint64_t last_peak_thorough_hash = 0ULL;
     uint64_t last_cm_hash = 0ULL;
     uint64_t last_cm_deep_hash = 0ULL;
+    uint64_t last_hi_hash = 0ULL;
 
     IslandResult ir;
     ir.best_V = start_V;
     ir.best_sched = start_sched;
     ir.best_len = start_sched.num_instructions;
     ir.best_peak = start_sched.peak_registers;
+    ir.best_peak_prof = compute_peak_profile(ctx, start_sched.program);
+    if (ir.best_peak_prof.peak_live < start_sched.peak_registers) {
+        ir.best_peak_prof.peak_live = start_sched.peak_registers;
+    }
 
     auto& st = ir.stats;
     st.id = pz.id;
@@ -1252,6 +1341,7 @@ inline IslandResult run_triwalk_island(
     std::vector<reg_sched::Instruction> cur_prog = start_sched.program;
     int cur_len = start_sched.num_instructions;
     int cur_peak = start_sched.peak_registers;
+    PeakProfile cur_peak_prof = ir.best_peak_prof;
     double cur_E = energy_of(cur_len, cur_peak);
     uint64_t cur_zhash = compute_zobrist(cur_V);
 
@@ -1375,27 +1465,44 @@ inline IslandResult run_triwalk_island(
             if (!cfg.enable_soft_reg || peak > cfg.soft_reg_cap) return 0;
         }
 
+        PeakProfile cand_prof{peak, 0, 0};
+        if (sres.feasible && sres.verified && peak >= ctx.num_registers - 1) {
+            cand_prof = compute_peak_profile(ctx, sres.program);
+            if (cand_prof.peak_live < peak) cand_prof.peak_live = peak;
+        }
+
         double cand_E = energy_of(cand_len, peak);
         bool is_new_best = false;
 
         // Update best_feasible strictly on <= num_registers verified schedules (using true sres.num_instructions)!
         if (sres.feasible && sres.verified) {
             const int sched_len = sres.num_instructions;
-            if (sched_len < ir.best_len ||
-                (sched_len == ir.best_len && peak < ir.best_peak)) {
+            const bool strict_len_or_peak =
+                (sched_len < ir.best_len) ||
+                (sched_len == ir.best_len && peak < ir.best_peak);
+            const bool peak48_lex_upgrade =
+                cfg.enable_peak48_decomp &&
+                sched_len == ir.best_len && peak == ir.best_peak &&
+                peak >= ctx.num_registers - 1 &&
+                is_peak_lex_better(sched_len, cand_prof, ir.best_len, ir.best_peak_prof, ctx.num_registers);
+            if (strict_len_or_peak || peak48_lex_upgrade) {
                 ir.best_V = cand_V;
                 ir.best_sched = sres;
                 ir.best_len = sched_len;
                 ir.best_peak = peak;
-                is_new_best = true;
-                moves_since_best = 0;
-                last_best_time = elapsed_sec(t0);
-                record_lineage(ir.best_len, ir.best_peak, ir.best_V);
+                ir.best_peak_prof = cand_prof;
+                if (strict_len_or_peak) {
+                    is_new_best = true;
+                    moves_since_best = 0;
+                    last_best_time = elapsed_sec(t0);
+                    record_lineage(ir.best_len, ir.best_peak, ir.best_V);
+                }
             }
         }
 
         bool accept = false;
         bool is_neutral_accept = false;
+        bool is_peak48_decomp = false;
         std::vector<int> cand_tc_cache;
         std::pair<int, int64_t> cand_conc_cache = {0, 0};
 
@@ -1406,13 +1513,26 @@ inline IslandResult run_triwalk_island(
             // Strictly lower register pressure on equal-length tie: always accept to escape peak48!
             accept = true;
             is_neutral_accept = true;
+            if (cur_peak >= ctx.num_registers - 1) is_peak48_decomp = true;
+        } else if (cfg.enable_peak48_decomp && std::abs(cand_E - cur_E) <= 1e-9 &&
+                   cand_len == cur_len && peak == cur_peak &&
+                   peak >= ctx.num_registers - 1 && peak <= ctx.num_registers &&
+                   is_peak_lex_better(cand_len, cand_prof, cur_len, cur_peak_prof, ctx.num_registers) &&
+                   (!is_tabu_visited(cand_zh) || cand_prof.at_peak_steps < cur_peak_prof.at_peak_steps)) {
+            // Move 12: Peak-48 Decompression Tie-Breaking (fewer steps with live >= 47 / >= 48!)
+            accept = true;
+            is_neutral_accept = true;
+            is_peak48_decomp = true;
         } else if (cfg.enable_lateral && allow_lateral_here && std::abs(cand_E - cur_E) <= 1e-9) {
             if (cfg.enable_ils) {
-                // Triwalk v4 Diversity-Gated Neutral Walk:
-                // Never drift INTO peak == 48 on a neutral tie; accept unseen states (4096-state
-                // O(1) tabu ring!) that strictly increase private-cone concentration OR perform a
-                // genuine structural swap without worsening register pressure!
-                if (!is_tabu_visited(cand_zh) && peak <= ctx.num_registers &&
+                // Triwalk v4/v5 Diversity-Gated Neutral Walk + Peak-48 plateau guard:
+                // Never drift INTO peak == 48 on a neutral tie; when already at peak == 48,
+                // guard against inflating at_peak/near_peak step counts!
+                const bool pk48_bloat =
+                    cfg.enable_peak48_decomp && cur_peak >= ctx.num_registers && peak >= ctx.num_registers &&
+                    (cand_prof.at_peak_steps > cur_peak_prof.at_peak_steps + 1 ||
+                     cand_prof.near_peak_steps > cur_peak_prof.near_peak_steps + 2);
+                if (!pk48_bloat && !is_tabu_visited(cand_zh) && peak <= ctx.num_registers &&
                     !(peak == ctx.num_registers && cur_peak < ctx.num_registers)) {
                     cand_tc_cache = compute_target_exclusive_costs(ctx, cand_V, sc);
                     cand_conc_cache = compute_cone_concentration(cand_tc_cache);
@@ -1445,6 +1565,7 @@ inline IslandResult run_triwalk_island(
             if (sres.feasible && sres.verified) cur_prog = std::move(sres.program);
             cur_len = cand_len;
             cur_peak = peak;
+            cur_peak_prof = cand_prof;
             cur_E = cand_E;
             cur_zhash = cand_zh;
             push_tabu_visited(cur_zhash);
@@ -1456,6 +1577,7 @@ inline IslandResult run_triwalk_island(
                 ++moves_since_cost_refresh;
             }
             if (is_neutral_accept) ++st.neutral_accepts;
+            if (is_peak48_decomp) ++st.peak48_decomp_accepts;
             if (peak > ctx.num_registers) ++st.soft_reg_accepts;
             return is_new_best ? 2 : 1;
         }
@@ -1482,7 +1604,9 @@ inline IslandResult run_triwalk_island(
             if (!dr.ok || dr.freed_ops < 2 || dr.destroyed_targets.size() != 1) continue;
 
             pi_work.build(ctx, dr.surviving_pool, dr.destroyed_targets);
-            // Full implicit D2 + Cost-3/4 runs inside rebuild_single_target directly.
+            if (cfg.enable_d2_local) pi_work.ensure_d2_local(nullptr, 16384);
+            else pi_work.clear_d2_local();
+            // Full implicit D2 + D2_local + Cost-3/4 runs inside rebuild_single_target directly.
             RebuildOptions ro;
             ro.max_cost = dr.freed_ops - 1;
             ro.strict_tabu = false;
@@ -1490,6 +1614,7 @@ inline IslandResult run_triwalk_island(
             ro.full_layer3b = (ro.max_cost == 3);
             ro.enable_layer4 = (ro.max_cost >= 4);
             ro.enable_d2_mitm = cfg.enable_d2_mitm && (ro.max_cost >= 4);
+            ro.enable_d2_local = cfg.enable_d2_local;
             ro.enable_beam = (ro.max_cost >= 5 && beam_used < 24);
             if (ro.enable_beam) ++beam_used;
             ro.beam_width = 14;
@@ -1531,10 +1656,13 @@ inline IslandResult run_triwalk_island(
                         ir.best_sched = pres;
                         ir.best_len = pres.num_instructions;
                         ir.best_peak = pres.peak_registers;
+                        ir.best_peak_prof = compute_peak_profile(ctx, pres.program);
+                        if (ir.best_peak_prof.peak_live < pres.peak_registers) ir.best_peak_prof.peak_live = pres.peak_registers;
                         cur_V = ir.best_V;
                         cur_prog = pres.program;
                         cur_len = non_start_count(ctx, cur_V);
                         cur_peak = pres.peak_registers;
+                        cur_peak_prof = ir.best_peak_prof;
                         cur_E = energy_of(cur_len, cur_peak);
                         cur_zhash = compute_zobrist(cur_V);
                         record_lineage(ir.best_len, ir.best_peak, ir.best_V);
@@ -1843,6 +1971,7 @@ inline IslandResult run_triwalk_island(
             cmo.enable_birthday_4node = true;
             cmo.enable_dual_parent = true;
             cmo.enable_deep_probe = allow_deep && cfg.enable_shifted_factor;
+            cmo.enable_d2_local = cfg.enable_d2_local;
             cmo.max_returned = allow_deep ? 10 : 6;
 
             const uint64_t scanned_hash = cur_zhash;
@@ -1890,6 +2019,123 @@ inline IslandResult run_triwalk_island(
             moves_since_cost_refresh = 0;
         }
         return any_accepted;
+    };
+
+    // Move 10 Sweep (Triwalk v5) — Brand-New Shared-Hub / Common-Factor Insertion
+    // Proposes non-existent intermediate hubs H (exact/shifted GCDs, CF shared divisors,
+    // B1/D1 intersections, isqrt hubs, S1/D2_local divisors) compressing 2..6 cones at once!
+    auto global_hub_insert_sweep = [&](bool allow_neutral_tie, int max_hubs, int max_rounds) -> bool {
+        if (!cfg.enable_hub_insert || ctx.missing_targets.size() < 2) return false;
+        bool any_accepted = false;
+        const double hi_deadline = std::min(time_budget_sec * 0.94, elapsed_sec(t0) + 0.55);
+
+        for (int round = 0; round < max_rounds; ++round) {
+            if (elapsed_sec(t0) >= hi_deadline) break;
+            if (!allow_neutral_tie && cur_zhash == last_hi_hash) break;
+
+            ++st.hub_insert_tries;
+            HubInsertOptions hio;
+            hio.max_targets_per_hub = 6;
+            hio.max_hubs_to_try = max_hubs;
+            hio.max_hub_build_cost = 4;
+            hio.allow_neutral = allow_neutral_tie;
+            hio.enable_shifted_factor = cfg.enable_shifted_factor;
+            hio.enable_d2_local = cfg.enable_d2_local;
+            hio.max_returned = 4;
+
+            const uint64_t scanned_hash = cur_zhash;
+            auto cands = find_hub_insert_candidates(
+                ctx, cur_V, target_costs, hio, sc, pi_work, ff_work, rng);
+            if (!allow_neutral_tie) last_hi_hash = scanned_hash;
+
+            bool round_acc = false;
+            bool accepted_neutral = false;
+            for (const auto& hc : cands) {
+                if (elapsed_sec(t0) >= hi_deadline) break;
+                const int before_len = cur_len;
+                const int acc = try_accept_candidate(hc.cand_V, 0.0, allow_neutral_tie);
+                if (acc > 0) {
+                    ++st.hub_insert_accepts;
+                    if (acc == 2 || cur_len < before_len) {
+                        ++st.hub_insert_improves;
+                        ++st.sweep_improves;
+                    } else {
+                        accepted_neutral = true;
+                    }
+                    ++st.total_moves;
+                    any_accepted = true;
+                    round_acc = true;
+                    break;
+                }
+            }
+            if (!round_acc || accepted_neutral) break;
+        }
+        if (any_accepted) {
+            target_costs = compute_target_exclusive_costs(ctx, cur_V, sc);
+            cur_conc = compute_cone_concentration(target_costs);
+            moves_since_cost_refresh = 0;
+            if (cfg.enable_cross_merge && elapsed_sec(t0) < time_budget_sec * 0.93) {
+                global_cross_merge_sweep(false, false, 2);
+            }
+        }
+        return any_accepted;
+    };
+
+    // Move 11 Mid-Run Memetic Crossover (Triwalk v5) against diverse parent pool
+    uint64_t last_memetic_best_hash = 0ULL;
+    auto run_memetic_pool_cross = [&]() -> bool {
+        if (!cfg.enable_memetic || extra_parents == nullptr || extra_parents->empty()) return false;
+        if (ctx.missing_targets.size() < 2) return false;
+        const uint64_t bhash = compute_zobrist(ir.best_V);
+        if (bhash == last_memetic_best_hash) return false;
+        last_memetic_best_hash = bhash;
+
+        TracedParent cur_tp = !ir.best_sched.program.empty()
+                                  ? trace_parent_program(ctx, ir.best_sched.program)
+                                  : trace_parent_values(ctx, ir.best_V, sc);
+        if (!cur_tp.valid) return false;
+
+        std::vector<TracedParent> parents;
+        parents.reserve(1 + extra_parents->size());
+        parents.push_back(std::move(cur_tp));
+        for (const auto& ep : *extra_parents) {
+            if (ep.valid && ep.zhash != parents[0].zhash) {
+                parents.push_back(ep);
+            }
+        }
+        if (parents.size() < 2) return false;
+
+        MemeticCrossOptions mopts;
+        mopts.num_subset_trials = 4;
+        mopts.max_returned = 4;
+        mopts.max_len_slack = 4;
+        mopts.enable_union_prune = true;
+        mopts.enable_set_cover = true;
+
+        auto offspring = generate_memetic_offspring(ctx, parents, mopts, sc, rng);
+        st.memetic_offspring += static_cast<uint64_t>(offspring.size());
+        bool any_acc = false;
+        for (const auto& off : offspring) {
+            if (elapsed_sec(t0) >= time_budget_sec * 0.93) break;
+            const int before_len = cur_len;
+            const int acc = try_accept_candidate(off.values, 0.0, cfg.enable_lateral);
+            if (acc > 0) {
+                ++st.memetic_accepts;
+                if (acc == 2 || cur_len < before_len) {
+                    ++st.memetic_improves;
+                    ++st.sweep_improves;
+                }
+                ++st.total_moves;
+                any_acc = true;
+                if (acc == 2) break;
+            }
+        }
+        if (any_acc) {
+            target_costs = compute_target_exclusive_costs(ctx, cur_V, sc);
+            cur_conc = compute_cone_concentration(target_costs);
+            moves_since_cost_refresh = 0;
+        }
+        return any_acc;
     };
 
     // Bounded ILS Basin-Hopping Kick (Triwalk v4):
@@ -2039,6 +2285,7 @@ inline IslandResult run_triwalk_island(
                 ro.enable_layer3b = (ro.max_cost >= 3);
                 ro.enable_layer4 = (ro.max_cost >= 4);
                 ro.enable_d2_mitm = cfg.enable_d2_mitm && (ro.max_cost >= 4 && cur_V.size() < 240);
+                ro.enable_d2_local = cfg.enable_d2_local;
                 ro.enable_beam = false;
                 ro.beam_width = 8;
                 ro.max_returned = 2;
@@ -2125,6 +2372,8 @@ inline IslandResult run_triwalk_island(
             ir.best_sched = ksched;
             ir.best_len = ksched.num_instructions;
             ir.best_peak = kpeak;
+            ir.best_peak_prof = compute_peak_profile(ctx, ksched.program);
+            if (ir.best_peak_prof.peak_live < kpeak) ir.best_peak_prof.peak_live = kpeak;
             moves_since_best = 0;
             last_best_time = elapsed_sec(t0);
             record_lineage(ir.best_len, ir.best_peak, ir.best_V);
@@ -2156,11 +2405,14 @@ inline IslandResult run_triwalk_island(
             DestroyResult d2 = destroy_cone(ctx, cur_V, {tv}, {}, 1, sc);
             if (!d2.ok || d2.destroyed_targets.size() != 1 || d2.freed_ops < 3) continue;
             pi_work.build(ctx, d2.surviving_pool, d2.destroyed_targets);
+            if (cfg.enable_d2_local) pi_work.ensure_d2_local(nullptr, 16384);
+            else pi_work.clear_d2_local();
             RebuildOptions ro2;
             ro2.max_cost = d2.freed_ops - 1;
             ro2.enable_layer3b = (ro2.max_cost >= 3);
             ro2.enable_layer4 = (ro2.max_cost >= 4);
             ro2.enable_d2_mitm = cfg.enable_d2_mitm && (ro2.max_cost >= 4);
+            ro2.enable_d2_local = cfg.enable_d2_local;
             ro2.enable_beam = false;
             ro2.max_returned = 1;
             auto rc2 = rebuild_single_target(pi_work, tv, ro2, nullptr, rng);
@@ -2189,6 +2441,9 @@ inline IslandResult run_triwalk_island(
                 }
             }
         }
+        if (cfg.enable_hub_insert && elapsed_sec(t0) < descent_deadline) {
+            global_hub_insert_sweep(false, 4, 1);
+        }
         if (cfg.enable_cross_merge && elapsed_sec(t0) < descent_deadline) {
             global_cross_merge_sweep(false, false, 2);
         }
@@ -2204,6 +2459,7 @@ inline IslandResult run_triwalk_island(
             cur_prog = ir.best_sched.program;
             cur_len = ir.best_len;
             cur_peak = ir.best_peak;
+            cur_peak_prof = ir.best_peak_prof;
             cur_E = energy_of(cur_len, cur_peak);
             cur_zhash = compute_zobrist(cur_V);
             ils_grace_moves = 0;
@@ -2225,6 +2481,9 @@ inline IslandResult run_triwalk_island(
         }
         if (cfg.enable_cross_merge && time_budget_sec >= 0.8) {
             global_cross_merge_sweep(true, false, 6);
+        }
+        if (cfg.enable_hub_insert && time_budget_sec >= 1.2) {
+            global_hub_insert_sweep(false, 6, 2);
         }
         if (cfg.enable_d2_mitm && time_budget_sec >= 8.0 && island_id == 0) {
             const std::size_t s1_exp = (time_budget_sec >= 12.0) ? 2600ULL : 1800ULL;
@@ -2290,6 +2549,10 @@ inline IslandResult run_triwalk_island(
             cur_zhash != last_cm_hash && elapsed_sec(t0) < time_budget_sec * 0.92) {
             global_cross_merge_sweep(false, false, 3);
         }
+        if (cfg.enable_hub_insert && (iter % 180ULL) == 90ULL &&
+            cur_zhash != last_hi_hash && elapsed_sec(t0) < time_budget_sec * 0.90) {
+            global_hub_insert_sweep(false, 5, 1);
+        }
         if (cfg.enable_ils) {
             const double now_s = elapsed_sec(t0);
             const int stag_moves = (cur_V.size() >= 220) ? 28 : ((cur_V.size() >= 140) ? 65 : 140);
@@ -2299,7 +2562,9 @@ inline IslandResult run_triwalk_island(
                 (now_s - last_best_time) >= stag_sec &&
                 (now_s - last_ils_time) >= cool_sec &&
                 (time_budget_sec - now_s) >= std::max(1.1, time_budget_sec * 0.10)) {
-                run_ils_kick();
+                if (!run_memetic_pool_cross()) {
+                    run_ils_kick();
+                }
             }
         }
         if ((moves_since_best >= 220 || (cfg.enable_ils && ils_grace_moves == 0 && moves_since_best >= 65)) &&
@@ -2309,6 +2574,7 @@ inline IslandResult run_triwalk_island(
             cur_prog = ir.best_sched.program;
             cur_len = ir.best_len;
             cur_peak = ir.best_peak;
+            cur_peak_prof = ir.best_peak_prof;
             cur_E = energy_of(cur_len, cur_peak);
             cur_zhash = compute_zobrist(cur_V);
             target_costs = compute_target_exclusive_costs(ctx, cur_V, sc);
@@ -2346,7 +2612,13 @@ inline IslandResult run_triwalk_island(
         int w8 = (cfg.enable_rrk && ctx.missing_targets.size() >= 3)
                      ? (cur_peak >= ctx.num_registers - 1 ? 8 : 6)
                      : 0;
-        int w_tot = w0 + w1 + w2 + w3 + w4 + w5 + w6 + w7 + w8;
+        int w9 = (cfg.enable_hub_insert && ctx.missing_targets.size() >= 2)
+                     ? ((cur_zhash != last_hi_hash) ? 9 : 3)
+                     : 0;
+        int w10 = (cfg.enable_backbone_rrk && ctx.missing_targets.size() >= 4)
+                      ? ((pz.family == "shared" || pz.family == "multiplicative") ? 8 : 5)
+                      : 0;
+        int w_tot = w0 + w1 + w2 + w3 + w4 + w5 + w6 + w7 + w8 + w9 + w10;
         int roll = rng.next_int(w_tot);
         int move_type = 0;
         if (roll < w0) move_type = 0;
@@ -2357,7 +2629,9 @@ inline IslandResult run_triwalk_island(
         else if (roll < w0 + w1 + w2 + w3 + w4 + w5) move_type = 5;
         else if (roll < w0 + w1 + w2 + w3 + w4 + w5 + w6) move_type = 6;
         else if (roll < w0 + w1 + w2 + w3 + w4 + w5 + w6 + w7) move_type = 7;
-        else move_type = 8;
+        else if (roll < w0 + w1 + w2 + w3 + w4 + w5 + w6 + w7 + w8) move_type = 8;
+        else if (roll < w0 + w1 + w2 + w3 + w4 + w5 + w6 + w7 + w8 + w9) move_type = 9;
+        else move_type = 10;
 
         // ====================================================================
         // MOVE 1: 1-to-3 Target Cone Destroy & Rebuild (Cone-LNS)
@@ -2452,13 +2726,13 @@ inline IslandResult run_triwalk_island(
             MultiRebuildResult mr = rebuild_multi_targets(
                 ctx, dr.surviving_pool, dr.destroyed_targets, max_ops,
                 use_tabu ? &tabu_map : nullptr, use_tabu, rng, pi_work,
-                true, cfg.max_destroy >= 2, 22, true, cfg.enable_d2_mitm);
+                true, cfg.max_destroy >= 2, 22, true, cfg.enable_d2_mitm, cfg.enable_d2_local);
 
             if (!mr.ok && use_tabu) {
                 // Retry without strict tabu if strict tabu found nothing
                 mr = rebuild_multi_targets(
                     ctx, dr.surviving_pool, dr.destroyed_targets, max_ops,
-                    &tabu_map, false, rng, pi_work, false, cfg.max_destroy >= 2, 22, true, cfg.enable_d2_mitm);
+                    &tabu_map, false, rng, pi_work, false, cfg.max_destroy >= 2, 22, true, cfg.enable_d2_mitm, cfg.enable_d2_local);
             }
             if (!mr.ok) continue;
 
@@ -2532,7 +2806,7 @@ inline IslandResult run_triwalk_island(
 
             MultiRebuildResult mr = rebuild_multi_targets(
                 ctx, dr.surviving_pool, dr.destroyed_targets, max_ops,
-                &tabu_map, true, rng, pi_work, true, cfg.max_destroy >= 2, 20, true, cfg.enable_d2_mitm);
+                &tabu_map, true, rng, pi_work, true, cfg.max_destroy >= 2, 20, true, cfg.enable_d2_mitm, cfg.enable_d2_local);
             if (!mr.ok) continue;
 
             std::vector<uint64_t> cand_V = dr.surviving_pool;
@@ -2809,6 +3083,8 @@ inline IslandResult run_triwalk_island(
 
                     // Rebuild internal intermediate `c_val` from K_sub using fast implicit Deep MITM + Quotient-Nudge!
                     pi_work.build(ctx, K_sub, {c_val});
+                    if (cfg.enable_d2_local) pi_work.ensure_d2_local(nullptr, 16384);
+                    else pi_work.clear_d2_local();
                     StampedU64Map tabu_map;
                     bool use_tabu = cfg.enable_lateral && (rng.next_int(100) < 45);
                     if (use_tabu) {
@@ -2825,6 +3101,7 @@ inline IslandResult run_triwalk_island(
                     ro.full_layer3b = (ro.max_cost <= 3);
                     ro.enable_layer4 = (ro.max_cost >= 4);
                     ro.enable_d2_mitm = cfg.enable_d2_mitm && (ro.max_cost >= 4);
+                    ro.enable_d2_local = cfg.enable_d2_local;
                     ro.enable_beam = (ro.max_cost >= 5);
                     ro.beam_width = 16;
                     ro.max_returned = 4;
@@ -2870,7 +3147,7 @@ inline IslandResult run_triwalk_island(
                     if (max_ops >= static_cast<int>(dr.destroyed_targets.size())) {
                         MultiRebuildResult mr = rebuild_multi_targets(
                             ctx, dr.surviving_pool, dr.destroyed_targets, max_ops,
-                            &tabu_map, true, rng, pi_work, true, true, 18, true, cfg.enable_d2_mitm);
+                            &tabu_map, true, rng, pi_work, true, true, 18, true, cfg.enable_d2_mitm, cfg.enable_d2_local);
                         if (mr.ok) {
                             std::vector<uint64_t> cand_V = dr.surviving_pool;
                             cand_V.insert(cand_V.end(), mr.added.begin(), mr.added.end());
@@ -3112,7 +3389,7 @@ inline IslandResult run_triwalk_island(
                             const int allow_ops = dr.freed_ops + (cur_peak >= ctx.num_registers ? 1 : 0);
                             MultiRebuildResult mr = rebuild_multi_targets(
                                 ctx, dr.surviving_pool, dr.destroyed_targets, allow_ops,
-                                &ban_u, true, rng, pi_work, true, true, 16, true, cfg.enable_d2_mitm);
+                                &ban_u, true, rng, pi_work, true, true, 16, true, cfg.enable_d2_mitm, cfg.enable_d2_local);
 
                             // If single target destroyed, also try Move 5 Shifted Pollard-Rho banning bn_val!
                             std::vector<uint64_t> best_add;
@@ -3359,6 +3636,8 @@ inline IslandResult run_triwalk_island(
             }
 
             pi_work.build(ctx, dr.surviving_pool, {T1, T2});
+            if (cfg.enable_d2_local) pi_work.ensure_d2_local(&core_vals, 16384);
+            else pi_work.clear_d2_local();
             ff_work.build(ctx, dr.surviving_pool, &core_vals, true);
 
             const int max_total = dr.freed_ops + (cfg.enable_lateral && temp > 0.25 && rng.next_int(100) < 25 ? 1 : (cfg.enable_lateral ? 0 : -1));
@@ -3409,6 +3688,7 @@ inline IslandResult run_triwalk_island(
                 ro.full_layer3b = (ro.max_cost == 3);
                 ro.enable_layer4 = (ro.max_cost >= 4);
                 ro.enable_d2_mitm = cfg.enable_d2_mitm && (ro.max_cost >= 4);
+                ro.enable_d2_local = cfg.enable_d2_local;
                 ro.enable_beam = (ro.max_cost >= 5 && pi_work.K_sorted.size() <= 190);
                 ro.beam_width = 10;
                 ro.max_returned = 3;
@@ -3685,7 +3965,7 @@ inline IslandResult run_triwalk_island(
         // 6..12 peak regs) and rebuilds across 3 dynamic cone orderings with
         // zero-copy overlay (Deep MITM + Move 5 Pollard-Rho + Move 8 braiding)!
         // ====================================================================
-        else {
+        else if (move_type == 8) {
             ++st.rrk_tries;
             const int nT = static_cast<int>(ctx.missing_targets.size());
             if (nT < 3) continue;
@@ -3791,6 +4071,8 @@ inline IslandResult run_triwalk_island(
             }
 
             pi_work.build(ctx, dr.surviving_pool, dr.destroyed_targets);
+            if (cfg.enable_d2_local) pi_work.ensure_d2_local(&core_vals, 16384);
+            else pi_work.clear_d2_local();
             ff_work.build(ctx, dr.surviving_pool, &core_vals, true);
 
             const int slack = (cfg.enable_lateral && temp > 0.25 && rng.next_int(100) < 20)
@@ -3956,6 +4238,7 @@ inline IslandResult run_triwalk_island(
                         ro.full_layer3b = (ro.max_cost == 3);
                         ro.enable_layer4 = (ro.max_cost >= 4);
                         ro.enable_d2_mitm = cfg.enable_d2_mitm && (ro.max_cost >= 4 && cur_V.size() < 230);
+                        ro.enable_d2_local = cfg.enable_d2_local;
                         ro.enable_beam = false;
                         ro.beam_width = 8;
                         ro.max_returned = 2;
@@ -4056,6 +4339,7 @@ inline IslandResult run_triwalk_island(
                         cmo_m.enable_birthday_4node = false;
                         cmo_m.enable_dual_parent = true;
                         cmo_m.enable_deep_probe = false;
+                        cmo_m.enable_d2_local = cfg.enable_d2_local;
                         cmo_m.max_returned = 2;
                         auto mc = find_cross_merge_candidates(ctx, micro_dag, cm_sc, cmo_m, nullptr, nullptr);
                         if (!mc.empty() && mc[0].net_saving >= 1) {
@@ -4069,6 +4353,447 @@ inline IslandResult run_triwalk_island(
                 if (acc > 0) {
                     ++st.rrk_accepts;
                     if (acc == 2 || cur_len < before_len) ++st.rrk_improves;
+                }
+            }
+        }
+        // ====================================================================
+        // MOVE 10 (Triwalk v5): Brand-New Shared-Hub / Common-Factor Insertion
+        // ====================================================================
+        else if (move_type == 9) {
+            if (cur_zhash != last_hi_hash) {
+                global_hub_insert_sweep(false, 6, 2);
+            } else if (cfg.enable_lateral && cfg.enable_ils) {
+                global_hub_insert_sweep(true, 4, 1);
+            }
+        }
+        // ====================================================================
+        // MOVE 13 (Triwalk v5): Deep K=4..6 Connected Shared-Backbone R&R
+        // Targets connected shared-ancestor backbone clusters (4..6 targets/nodes)
+        // on shared & multiplicative puzzles, proposes brand-new backbone hubs
+        // (banning old backbone), and rebuilds jointly with D2_local + Pollard-Rho!
+        // ====================================================================
+        else if (move_type == 10) {
+            ++st.backbone_rrk_tries;
+            const int nT = static_cast<int>(ctx.missing_targets.size());
+            if (nT < 4) continue;
+
+            ClosureDag bdag;
+            if (!run_forward_closure(ctx, cur_V, ctx.unique_targets, bdag, sc, false)) continue;
+            build_dag_children(bdag);
+
+            const int N = static_cast<int>(bdag.vals.size());
+            const int n_words = (nT + 63) >> 6;
+
+            std::unordered_map<uint64_t, int> tgt_to_idx;
+            tgt_to_idx.reserve(static_cast<std::size_t>(nT) * 2 + 8);
+            for (int i = 0; i < nT; ++i) {
+                tgt_to_idx[ctx.missing_targets[static_cast<std::size_t>(i)]] = i;
+            }
+
+            // Compute exact downstream missing-target bitmask for every node via reverse topo pass
+            std::vector<uint64_t> down_mask(static_cast<std::size_t>(N) * static_cast<std::size_t>(n_words), 0ULL);
+            auto mask_ptr = [&](int u) -> uint64_t* {
+                return &down_mask[static_cast<std::size_t>(u) * static_cast<std::size_t>(n_words)];
+            };
+            auto mask_count = [&](int u) -> int {
+                const uint64_t* mp = mask_ptr(u);
+                int cnt = 0;
+                for (int w = 0; w < n_words; ++w) cnt += std::popcount(mp[w]);
+                return cnt;
+            };
+
+            for (int k = static_cast<int>(bdag.topo_order.size()) - 1; k >= 0; --k) {
+                const int u = bdag.topo_order[static_cast<std::size_t>(k)];
+                uint64_t* mu = mask_ptr(u);
+                if (bdag.is_target[static_cast<std::size_t>(u)]) {
+                    auto it = tgt_to_idx.find(bdag.vals[static_cast<std::size_t>(u)]);
+                    if (it != tgt_to_idx.end()) {
+                        const int ti = it->second;
+                        mu[ti >> 6] |= (1ULL << static_cast<unsigned>(ti & 63));
+                    }
+                }
+                for (int ch : bdag.children[static_cast<std::size_t>(u)]) {
+                    const uint64_t* mc = mask_ptr(ch);
+                    for (int w = 0; w < n_words; ++w) mu[w] |= mc[w];
+                }
+            }
+
+            // Collect internal shared-backbone candidates (fanout >= 2, value >= 8, covering 2..6 targets)
+            struct BackboneCand {
+                int node = -1;
+                int t_cnt = 0;
+                double score = 0.0;
+            };
+            std::vector<BackboneCand> bcands;
+            bcands.reserve(64);
+            for (int u = 0; u < N; ++u) {
+                if (bdag.is_start[static_cast<std::size_t>(u)] || bdag.is_target[static_cast<std::size_t>(u)]) continue;
+                if (bdag.consumer_count[static_cast<std::size_t>(u)] < 2) continue;
+                if (bdag.vals[static_cast<std::size_t>(u)] < 8ULL) continue;
+                const int tc = mask_count(u);
+                if (tc >= 2 && tc <= 6) {
+                    double sc_b = static_cast<double>(tc) * 4.5 +
+                                  static_cast<double>(bdag.consumer_count[static_cast<std::size_t>(u)]) * 1.6 +
+                                  static_cast<double>(bdag.depth[static_cast<std::size_t>(u)]) * 0.6 +
+                                  2.5 * rng.next_double();
+                    if (tc >= 4) sc_b += 6.0;  // strongly prefer 4..6 target backbone clusters
+                    bcands.push_back(BackboneCand{u, tc, sc_b});
+                }
+            }
+
+            std::vector<uint64_t> seed_targets;
+            std::vector<uint64_t> ban_backbone;
+            const int target_K = (nT >= 6 && rng.next_int(100) < 40) ? 6 : ((nT >= 5 && rng.next_int(100) < 55) ? 5 : 4);
+
+            if (!bcands.empty() && rng.next_int(100) < 72) {
+                std::sort(bcands.begin(), bcands.end(), [](const BackboneCand& a, const BackboneCand& b) {
+                    return a.score > b.score;
+                });
+                const int pick_top = std::min<int>(static_cast<int>(bcands.size()), 6);
+                const int root_u = bcands[static_cast<std::size_t>(rng.next_int(pick_top))].node;
+
+                // Grow a connected shared-backbone cluster around root_u (up to 6 internal nodes, union targets <= 6)
+                std::vector<uint64_t> union_mask(static_cast<std::size_t>(n_words), 0ULL);
+                const uint64_t* rmp = mask_ptr(root_u);
+                for (int w = 0; w < n_words; ++w) union_mask[static_cast<std::size_t>(w)] = rmp[w];
+
+                std::vector<int> cluster_nodes = {root_u};
+                std::vector<uint8_t> in_cluster(static_cast<std::size_t>(N), 0);
+                in_cluster[static_cast<std::size_t>(root_u)] = 1;
+
+                auto union_popcount = [&](int cand_u) -> int {
+                    const uint64_t* mp = mask_ptr(cand_u);
+                    int cnt = 0;
+                    for (int w = 0; w < n_words; ++w) cnt += std::popcount(union_mask[static_cast<std::size_t>(w)] | mp[w]);
+                    return cnt;
+                };
+
+                for (std::size_t qi = 0; qi < cluster_nodes.size() && cluster_nodes.size() < 6; ++qi) {
+                    const int cur_u = cluster_nodes[qi];
+                    auto try_expand = [&](int nb) {
+                        if (nb < 0 || nb >= N || in_cluster[static_cast<std::size_t>(nb)]) return;
+                        if (bdag.is_start[static_cast<std::size_t>(nb)] || bdag.is_target[static_cast<std::size_t>(nb)]) return;
+                        if (bdag.vals[static_cast<std::size_t>(nb)] < 8ULL) return;
+                        if (cluster_nodes.size() >= 6) return;
+                        const int upc = union_popcount(nb);
+                        if (upc <= 6) {
+                            in_cluster[static_cast<std::size_t>(nb)] = 1;
+                            cluster_nodes.push_back(nb);
+                            const uint64_t* mp = mask_ptr(nb);
+                            for (int w = 0; w < n_words; ++w) union_mask[static_cast<std::size_t>(w)] |= mp[w];
+                        }
+                    };
+                    try_expand(bdag.pred_a[static_cast<std::size_t>(cur_u)]);
+                    try_expand(bdag.pred_b[static_cast<std::size_t>(cur_u)]);
+                    for (int ch : bdag.children[static_cast<std::size_t>(cur_u)]) try_expand(ch);
+                }
+
+                // If cluster covers fewer than 4 targets, merge with a second high-overlap backbone candidate
+                int cur_tc = 0;
+                for (int w = 0; w < n_words; ++w) cur_tc += std::popcount(union_mask[static_cast<std::size_t>(w)]);
+                if (cur_tc < 4) {
+                    for (const auto& bc : bcands) {
+                        if (in_cluster[static_cast<std::size_t>(bc.node)]) continue;
+                        const int upc = union_popcount(bc.node);
+                        if (upc > cur_tc && upc <= 6) {
+                            in_cluster[static_cast<std::size_t>(bc.node)] = 1;
+                            cluster_nodes.push_back(bc.node);
+                            const uint64_t* mp = mask_ptr(bc.node);
+                            for (int w = 0; w < n_words; ++w) union_mask[static_cast<std::size_t>(w)] |= mp[w];
+                            cur_tc = upc;
+                            if (cur_tc >= target_K || cluster_nodes.size() >= 6) break;
+                        }
+                    }
+                }
+
+                for (int cu : cluster_nodes) ban_backbone.push_back(bdag.vals[static_cast<std::size_t>(cu)]);
+                for (int ti = 0; ti < nT; ++ti) {
+                    if ((union_mask[static_cast<std::size_t>(ti >> 6)] >> static_cast<unsigned>(ti & 63)) & 1ULL) {
+                        seed_targets.push_back(ctx.missing_targets[static_cast<std::size_t>(ti)]);
+                    }
+                }
+            }
+
+            // Fallback / Strategy 13B: Shared-ancestor affinity cluster of K=4..6 targets
+            if (seed_targets.size() < 4) {
+                seed_targets.clear();
+                ban_backbone.clear();
+                std::vector<uint8_t> used(static_cast<std::size_t>(nT), 0);
+                const int s0 = pick_weighted_target(used);
+                if (s0 < 0) continue;
+                used[static_cast<std::size_t>(s0)] = 1;
+                seed_targets.push_back(ctx.missing_targets[static_cast<std::size_t>(s0)]);
+
+                // Score every other target by number of shared internal ancestors with currently chosen cluster
+                for (int k = 1; k < target_K; ++k) {
+                    int best_j = -1;
+                    double best_aff = -1.0;
+                    for (int j = 0; j < nT; ++j) {
+                        if (used[static_cast<std::size_t>(j)]) continue;
+                        int shared_anc = 0;
+                        const int wj = j >> 6;
+                        const uint64_t bj = 1ULL << static_cast<unsigned>(j & 63);
+                        for (int u = 0; u < N; ++u) {
+                            if (bdag.is_start[static_cast<std::size_t>(u)] || bdag.is_target[static_cast<std::size_t>(u)]) continue;
+                            if (bdag.consumer_count[static_cast<std::size_t>(u)] < 2) continue;
+                            const uint64_t* mu = mask_ptr(u);
+                            if ((mu[wj] & bj) == 0ULL) continue;
+                            // Check if u also feeds any already-selected target
+                            bool hits_sel = false;
+                            for (int si = 0; si < nT; ++si) {
+                                if (used[static_cast<std::size_t>(si)] &&
+                                    ((mu[si >> 6] >> static_cast<unsigned>(si & 63)) & 1ULL)) {
+                                    hits_sel = true;
+                                    break;
+                                }
+                            }
+                            if (hits_sel) ++shared_anc;
+                        }
+                        const double aff = static_cast<double>(shared_anc) * 3.0 +
+                                           static_cast<double>(target_costs[static_cast<std::size_t>(j)]) * 0.8 +
+                                           rng.next_double();
+                        if (aff > best_aff) {
+                            best_aff = aff;
+                            best_j = j;
+                        }
+                    }
+                    if (best_j < 0) break;
+                    used[static_cast<std::size_t>(best_j)] = 1;
+                    seed_targets.push_back(ctx.missing_targets[static_cast<std::size_t>(best_j)]);
+                }
+            }
+            if (seed_targets.size() < 4) continue;
+
+            DestroyResult dr = destroy_cone(ctx, cur_V, seed_targets, ban_backbone, 6, sc);
+            if (!dr.ok || dr.destroyed_targets.size() < 4 ||
+                dr.freed_ops < static_cast<int>(dr.destroyed_targets.size()) + 3) {
+                continue;
+            }
+
+            std::vector<uint64_t> core_vals = extract_core_values(bdag, 56);
+            pi_work.build(ctx, dr.surviving_pool, dr.destroyed_targets);
+            if (cfg.enable_d2_local) pi_work.ensure_d2_local(&core_vals, 16384);
+            else pi_work.clear_d2_local();
+            ff_work.build(ctx, dr.surviving_pool, &core_vals, true);
+
+            const int slack = (cfg.enable_lateral && temp > 0.25 && rng.next_int(100) < 15)
+                                  ? 1
+                                  : (cfg.enable_lateral ? 0 : -1);
+            const int max_total = dr.freed_ops + slack;
+            if (max_total < static_cast<int>(dr.destroyed_targets.size())) continue;
+
+            // Build tabu on removed backbone helpers so new backbone actually restructures!
+            StampedU64Map bb_tabu;
+            const bool has_bb_tabu = !dr.removed_helpers.empty();
+            if (has_bb_tabu) {
+                bb_tabu.init(dr.removed_helpers.size() + 16);
+                for (uint64_t hv : dr.removed_helpers) bb_tabu.insert_or_assign(hv, 1ULL);
+            }
+
+            // Build 2 fast orderings: ascending & highest-GCD/scale-affinity
+            std::vector<uint64_t> ord_asc = dr.destroyed_targets;
+            std::sort(ord_asc.begin(), ord_asc.end());
+            std::vector<uint64_t> ord_aff = ord_asc;
+            {
+                const std::size_t m = ord_aff.size();
+                std::vector<std::pair<double, uint64_t>> asc_sc(m);
+                for (std::size_t i = 0; i < m; ++i) {
+                    double s = 0.0;
+                    const double li = std::log2(static_cast<double>(ord_aff[i]) + 1.0);
+                    for (std::size_t j = 0; j < m; ++j) {
+                        if (i == j) continue;
+                        const uint64_t g = gcd_u64(ord_aff[i], ord_aff[j]);
+                        if (g >= 4ULL) s += std::log2(static_cast<double>(g)) * 2.2;
+                        const double lj = std::log2(static_cast<double>(ord_aff[j]) + 1.0);
+                        s += 5.0 / (1.0 + std::abs(li - lj));
+                    }
+                    asc_sc[i] = {s, ord_aff[i]};
+                }
+                std::sort(asc_sc.begin(), asc_sc.end(), [](const auto& a, const auto& b) {
+                    if (a.first != b.first) return a.first > b.first;
+                    return a.second < b.second;
+                });
+                for (std::size_t i = 0; i < m; ++i) ord_aff[i] = asc_sc[i].second;
+            }
+
+            const uint64_t L = ctx.value_limit;
+            int best_bb_cost = max_total + 1;
+            std::vector<uint64_t> best_bb_added;
+
+            auto eval_bb_order = [&](const std::vector<uint64_t>& ord,
+                                     uint64_t seeded_H,
+                                     const std::vector<uint64_t>& preseed_hub,
+                                     bool tabu_lead) {
+                pi_work.clear_overlay();
+                ff_work.clear_overlay();
+                std::vector<uint64_t> added_all;
+                if (!preseed_hub.empty()) {
+                    pi_work.add_overlay_values(preseed_hub);
+                    ff_work.add_overlay_values(preseed_hub);
+                    added_all.insert(added_all.end(), preseed_hub.begin(), preseed_hub.end());
+                }
+
+                bool ok = true;
+                for (std::size_t ti = 0; ti < ord.size(); ++ti) {
+                    const uint64_t tv = ord[ti];
+                    if (ff_work.in_P(tv)) continue;
+                    const int rem_t = static_cast<int>(ord.size() - ti - 1);
+                    const int bud = best_bb_cost - 1 - static_cast<int>(added_all.size()) - rem_t;
+                    if (bud < 1) { ok = false; break; }
+
+                    const bool use_t = tabu_lead && has_bb_tabu && (ti < 2);
+                    const StampedU64Map* tptr = use_t ? &bb_tabu : nullptr;
+
+                    std::vector<uint64_t> best_s;
+                    if (seeded_H >= 4ULL) {
+                        std::vector<uint64_t> hdir;
+                        if (hub_detail::try_direct_from_hub(pi_work, seeded_H, tv, std::min(bud, 5), hdir)) {
+                            best_s = std::move(hdir);
+                        }
+                    }
+
+                    const int mitm_bud = best_s.empty()
+                                             ? std::min(bud, 8)
+                                             : std::min(bud, static_cast<int>(best_s.size()) - 1);
+                    if (mitm_bud >= 1) {
+                        RebuildOptions ro;
+                        ro.max_cost = mitm_bud;
+                        ro.strict_tabu = use_t;
+                        ro.enable_layer3b = (ro.max_cost >= 3);
+                        ro.full_layer3b = (ro.max_cost == 3);
+                        ro.enable_layer4 = (ro.max_cost >= 4);
+                        ro.enable_d2_mitm = cfg.enable_d2_mitm && (ro.max_cost >= 4 && cur_V.size() < 220);
+                        ro.enable_d2_local = cfg.enable_d2_local;
+                        ro.enable_beam = false;
+                        ro.max_returned = 1;
+                        auto rc = rebuild_single_target(pi_work, tv, ro, tptr, rng);
+                        if (!rc.empty() && (best_s.empty() || rc[0].added.size() < best_s.size())) {
+                            best_s = std::move(rc[0].added);
+                        }
+                    }
+
+                    if (cfg.enable_shifted_factor) {
+                        const int sf_bud = best_s.empty()
+                                               ? std::min(bud, 8)
+                                               : std::min(bud, static_cast<int>(best_s.size()) - 1);
+                        if (sf_bud >= 2) {
+                            ShiftedFactorOptions sfo;
+                            sfo.max_shifts = 12;
+                            sfo.max_div_lifts = 2;
+                            sfo.max_div_shifts = 4;
+                            sfo.max_s1_shifts = 2;
+                            sfo.strict_tabu = use_t;
+                            sfo.enable_three_factor = true;
+                            sfo.enable_two_level = false;
+                            sfo.rho_r_cap = (1ULL << 12);
+                            sfo.max_returned = 1;
+                            auto scands = ff_work.solve_shifted_factor(tv, sf_bud, sfo, rng, tptr);
+                            if (!scands.empty() && (best_s.empty() || scands[0].added.size() < best_s.size())) {
+                                best_s = std::move(scands[0].added);
+                            }
+                        }
+                    }
+
+                    if (best_s.empty()) { ok = false; break; }
+                    pi_work.add_overlay_values(best_s);
+                    ff_work.add_overlay_values(best_s);
+                    added_all.insert(added_all.end(), best_s.begin(), best_s.end());
+                }
+                pi_work.clear_overlay();
+                ff_work.clear_overlay();
+
+                if (ok) {
+                    std::vector<uint64_t> clean;
+                    clean.reserve(added_all.size());
+                    for (uint64_t v : added_all) {
+                        if (v == 0ULL || v > L) return;
+                        if (ff_work.P_set.contains(v)) continue;
+                        if (std::find(clean.begin(), clean.end(), v) == clean.end()) clean.push_back(v);
+                    }
+                    const int c = static_cast<int>(clean.size());
+                    if (c < best_bb_cost) {
+                        best_bb_cost = c;
+                        best_bb_added = std::move(clean);
+                    }
+                }
+            };
+
+            // Step A: Brand-new backbone hub proposal (explicitly banning old removed backbone!)
+            if (cfg.enable_hub_insert) {
+                std::vector<int> dummy_costs(dr.destroyed_targets.size(), 4);
+                auto hprops = harvest_brand_new_hubs(
+                    ctx, pi_work, dr.destroyed_targets, dummy_costs, nullptr,
+                    static_cast<int>(dr.destroyed_targets.size()), 3,
+                    has_bb_tabu ? &bb_tabu : nullptr);
+                int hubs_run = 0;
+                for (const auto& hp : hprops) {
+                    if (hubs_run >= 2) break;
+                    const uint64_t H = hp.hub;
+                    if (H < 4ULL || H > L || ff_work.in_P(H)) continue;
+                    std::vector<uint64_t> h_add;
+                    if (pi_work.in_S1(H)) {
+                        h_add = {H};
+                    } else {
+                        uint64_t u2 = 0ULL;
+                        if (pi_work.in_D2_local(H, u2)) h_add = {u2, H};
+                        else if (check_cost2_fast(pi_work, H, nullptr, false, u2)) h_add = {u2, H};
+                        else {
+                            RebuildOptions hro;
+                            hro.max_cost = 3;
+                            hro.strict_tabu = false;
+                            hro.enable_layer3b = true;
+                            hro.full_layer3b = true;
+                            hro.enable_layer4 = false;
+                            hro.enable_d2_mitm = false;
+                            hro.enable_d2_local = cfg.enable_d2_local;
+                            hro.enable_beam = false;
+                            hro.max_returned = 1;
+                            auto hc = rebuild_single_target(pi_work, H, hro, nullptr, rng);
+                            if (!hc.empty()) h_add = std::move(hc[0].added);
+                        }
+                    }
+                    if (!h_add.empty()) {
+                        ++hubs_run;
+                        eval_bb_order(ord_aff, H, h_add, false);
+                    }
+                }
+            }
+
+            // Step B: Direct multi-order joint rebuild (tabu-lead + ascending)
+            const std::vector<uint64_t> empty_h;
+            eval_bb_order(ord_aff, 0ULL, empty_h, cfg.enable_lateral);
+            if (ord_asc != ord_aff && best_bb_cost > static_cast<int>(dr.destroyed_targets.size()) + 1) {
+                eval_bb_order(ord_asc, 0ULL, empty_h, false);
+            }
+
+            if (!best_bb_added.empty() && best_bb_cost <= max_total) {
+                std::vector<uint64_t> cand_V = dr.surviving_pool;
+                cand_V.insert(cand_V.end(), best_bb_added.begin(), best_bb_added.end());
+
+                if (cfg.enable_cross_merge && best_bb_cost <= dr.freed_ops + 1 &&
+                    fast_quench_value_set(ctx, cand_V, sc, 16)) {
+                    ClosureDag micro_dag;
+                    if (run_forward_closure(ctx, cand_V, ctx.unique_targets, micro_dag, sc, false)) {
+                        build_dag_children(micro_dag);
+                        CrossMergeOptions cmo_m;
+                        cmo_m.allow_neutral = false;
+                        cmo_m.enable_birthday_4node = false;
+                        cmo_m.enable_dual_parent = true;
+                        cmo_m.enable_deep_probe = false;
+                        cmo_m.enable_d2_local = cfg.enable_d2_local;
+                        cmo_m.max_returned = 2;
+                        auto mc = find_cross_merge_candidates(ctx, micro_dag, cm_sc, cmo_m, nullptr, nullptr);
+                        if (!mc.empty() && mc[0].net_saving >= 1) {
+                            cand_V = std::move(mc[0].cand_V);
+                        }
+                    }
+                }
+
+                const int before_len = cur_len;
+                const int acc = try_accept_candidate(std::move(cand_V), temp, true);
+                if (acc > 0) {
+                    ++st.backbone_rrk_accepts;
+                    if (acc == 2 || cur_len < before_len) ++st.backbone_rrk_improves;
                 }
             }
         }
@@ -4098,6 +4823,8 @@ inline IslandResult run_triwalk_island(
                     ir.best_sched = std::move(rres);
                     ir.best_len = ir.best_sched.num_instructions;
                     ir.best_peak = ir.best_sched.peak_registers;
+                    ir.best_peak_prof = compute_peak_profile(ctx, ir.best_sched.program);
+                    if (ir.best_peak_prof.peak_live < ir.best_peak) ir.best_peak_prof.peak_live = ir.best_peak;
                     record_lineage(ir.best_len, ir.best_peak, ir.best_V);
                 }
             }
@@ -4127,6 +4854,8 @@ inline IslandResult run_triwalk_island(
                 ir.best_sched = std::move(fres);
                 ir.best_len = ir.best_sched.num_instructions;
                 ir.best_peak = ir.best_sched.peak_registers;
+                ir.best_peak_prof = compute_peak_profile(ctx, ir.best_sched.program);
+                if (ir.best_peak_prof.peak_live < ir.best_peak) ir.best_peak_prof.peak_live = ir.best_peak;
                 record_lineage(ir.best_len, ir.best_peak, ir.best_V);
             }
         }
@@ -4148,7 +4877,8 @@ inline SolveOutcome solve_puzzle(
     const PuzzleRecord& pz,
     const std::vector<reg_sched::Instruction>* init_program,
     const EngineConfig& cfg,
-    uint64_t puzzle_seed) {
+    uint64_t puzzle_seed,
+    const std::vector<std::vector<reg_sched::Instruction>>* pool_programs = nullptr) {
     auto t0 = detail::SteadyClock::now();
     SolveOutcome out;
     out.stats.id = pz.id;
@@ -4281,7 +5011,127 @@ inline SolveOutcome solve_puzzle(
     double spent = detail::elapsed_sec(t0);
     double rem_budget = std::max(0.0, cfg.seconds_per_puzzle - spent);
 
-    // 2. Multi-Island Schedule mixing --no-soft-reg, soft=50, and Multi-Scale Cold-Start islands!
+    // Move 11 (Triwalk v5): Build deduplicated Multi-Parent Pool (--init + --pool-csvs + cold seed)
+    // and run Exact Sub-DAG Memetic Crossover before launching islands!
+    std::vector<TracedParent> parent_pool;
+    std::vector<uint64_t> mem_div_V;
+    reg_sched::ScheduleResult mem_div_sched;
+    bool has_mem_div = false;
+
+    if (!cfg.seed_only && cfg.enable_memetic && ctx.missing_targets.size() >= 2) {
+        ClosureScratch msc;
+        std::unordered_set<uint64_t> seen_pzh;
+
+        // Parent 0: primary start_sched / start_V
+        TracedParent p0 = !start_sched.program.empty()
+                              ? trace_parent_program(ctx, start_sched.program)
+                              : trace_parent_values(ctx, start_V, msc);
+        if (p0.valid && seen_pzh.insert(p0.zhash).second) {
+            parent_pool.push_back(std::move(p0));
+        }
+
+        // Extra parents from --pool-csvs
+        if (pool_programs != nullptr) {
+            for (const auto& pprog : *pool_programs) {
+                if (pprog.empty()) continue;
+                DualVerifyOutcome pvo = strict_verify_program(pz, pprog);
+                if (!pvo.valid) continue;
+                TracedParent tp = trace_parent_program(ctx, pprog);
+                if (tp.valid && seen_pzh.insert(tp.zhash).second) {
+                    parent_pool.push_back(std::move(tp));
+                }
+                // If an external pool parent strictly beats start_sched, immediately adopt it!
+                if (pvo.length < start_sched.num_instructions ||
+                    (pvo.length == start_sched.num_instructions &&
+                     pvo.peak_live_regs < start_sched.peak_registers)) {
+                    start_sched.feasible = true;
+                    start_sched.valid_program = true;
+                    start_sched.verified = true;
+                    start_sched.num_instructions = pvo.length;
+                    start_sched.peak_registers = pvo.peak_live_regs;
+                    start_sched.program = pprog;
+                    start_V = detail::values_from_program(ctx, pprog);
+                    out.stats.memetic_won = true;
+                    ++out.stats.memetic_accepts;
+                    ++out.stats.memetic_improves;
+                }
+            }
+        }
+
+        // Internal multi-scale cold seed as a diverse parent (even without --pool-csvs!)
+        if (has_cold_seed && !cold_V.empty()) {
+            TracedParent pc = trace_parent_values(ctx, cold_V, msc);
+            if (pc.valid && seen_pzh.insert(pc.zhash).second) {
+                parent_pool.push_back(std::move(pc));
+            }
+        }
+
+        if (parent_pool.size() >= 2 && rem_budget >= 0.8) {
+            FastRng mrng(splitmix64(puzzle_seed ^ 0xa5a5a5a55a5a5a5aULL));
+            MemeticCrossOptions mopts;
+            mopts.num_subset_trials = 6;
+            mopts.max_returned = 6;
+            mopts.max_len_slack = 12;
+            mopts.enable_union_prune = true;
+            mopts.enable_set_cover = true;
+
+            auto offspring = generate_memetic_offspring(ctx, parent_pool, mopts, msc, mrng);
+            out.stats.memetic_offspring += static_cast<uint64_t>(offspring.size());
+
+            int sched_tried = 0;
+            for (const auto& off : offspring) {
+                if (sched_tried >= 4) break;
+                if (off.raw_len > start_sched.num_instructions + 6) continue;
+                ++sched_tried;
+
+                reg_sched::ScheduleResult os = reg_sched::try_schedule_48(
+                    ctx.spec, off.values, 0, puzzle_seed ^ (0x31415926ULL + static_cast<uint64_t>(sched_tried)));
+                if ((!os.feasible || !os.verified || os.num_instructions > off.raw_len + 2) &&
+                    off.raw_len <= start_sched.num_instructions) {
+                    reg_sched::ScheduleOptions topts;
+                    topts.mode = reg_sched::Mode::Thorough;
+                    topts.target_registers = ctx.num_registers;
+                    topts.early_stop_at_target = true;
+                    topts.allow_cross_recipes = (off.values.size() <= 320);
+                    topts.prune_dead_nodes = true;
+                    topts.minimize_peak_strictly = true;
+                    topts.max_recomputations = std::min(3, std::max(0, start_sched.num_instructions - off.raw_len));
+                    topts.time_budget_ms = 55.0;
+                    topts.seed = puzzle_seed ^ (0x27182818ULL + static_cast<uint64_t>(sched_tried));
+                    topts.verify = true;
+                    reg_sched::ScheduleResult ts = reg_sched::schedule_value_set(ctx.spec, off.values, topts);
+                    if (ts.feasible && ts.verified &&
+                        (!os.feasible || !os.verified || ts.num_instructions < os.num_instructions ||
+                         (ts.num_instructions == os.num_instructions && ts.peak_registers < os.peak_registers))) {
+                        os = std::move(ts);
+                    }
+                }
+                if (!os.feasible || !os.verified) continue;
+
+                const bool strictly_better =
+                    (os.num_instructions < start_sched.num_instructions) ||
+                    (os.num_instructions == start_sched.num_instructions &&
+                     os.peak_registers < start_sched.peak_registers);
+                if (strictly_better) {
+                    start_V = detail::values_from_program(ctx, os.program);
+                    start_sched = std::move(os);
+                    out.stats.memetic_won = true;
+                    ++out.stats.memetic_accepts;
+                    ++out.stats.memetic_improves;
+                } else if (!has_mem_div && os.num_instructions <= start_sched.num_instructions + 4) {
+                    mem_div_V = detail::values_from_program(ctx, os.program);
+                    mem_div_sched = std::move(os);
+                    has_mem_div = true;
+                    ++out.stats.memetic_accepts;
+                }
+            }
+        }
+        spent = detail::elapsed_sec(t0);
+        rem_budget = std::max(0.0, cfg.seconds_per_puzzle - spent);
+    }
+    const std::vector<TracedParent>* extra_p_ptr = parent_pool.empty() ? nullptr : &parent_pool;
+
+    // 2. Multi-Island Schedule mixing --no-soft-reg, soft=50, and Memetic/Cold-Start islands!
     // Works both when islands_per_puzzle == 1 (adaptive time-sliced phases) and > 1 (parallel OpenMP).
     std::vector<detail::IslandResult> island_results;
     const int n_par_islands = std::max(1, cfg.islands_per_puzzle);
@@ -4292,7 +5142,7 @@ inline SolveOutcome solve_puzzle(
         if (n_par_islands == 1) {
             island_results[0] = detail::run_triwalk_island(
                 pz, ctx, start_V, start_sched, cfg, 0, rem_budget,
-                splitmix64(puzzle_seed ^ 0x123456789abcdef0ULL));
+                splitmix64(puzzle_seed ^ 0x123456789abcdef0ULL), extra_p_ptr);
         } else {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) num_threads(n_par_islands)
@@ -4300,13 +5150,11 @@ inline SolveOutcome solve_puzzle(
             for (int k = 0; k < n_par_islands; ++k) {
                 uint64_t iseed = splitmix64(puzzle_seed ^ (0x9e3779b97f4a7c15ULL * static_cast<uint64_t>(k + 1)));
                 island_results[static_cast<std::size_t>(k)] = detail::run_triwalk_island(
-                    pz, ctx, start_V, start_sched, cfg, k, rem_budget, iseed);
+                    pz, ctx, start_V, start_sched, cfg, k, rem_budget, iseed, extra_p_ptr);
             }
         }
     } else if (n_par_islands == 1) {
         // Adaptive sequential multi-island schedule (zero OpenMP nested overhead!)
-        // Determine whether cold-start island deserves a dedicated slice:
-        // competitive within +20% of init OR hard 40+ bit puzzle with high ops/T >= 7.0!
         const double init_ops_t = ctx.unique_targets.empty()
                                       ? 0.0
                                       : static_cast<double>(start_sched.num_instructions) /
@@ -4316,46 +5164,52 @@ inline SolveOutcome solve_puzzle(
             (cold_sched.num_instructions <= static_cast<int>(start_sched.num_instructions * 1.22) ||
              (max_T >= (1ULL << 40) && init_ops_t >= 7.0 &&
               cold_sched.num_instructions <= static_cast<int>(start_sched.num_instructions * 1.38)));
+        const bool run_p2_candidate = (has_mem_div || run_cold_island) && (rem_budget >= 3.0);
 
-        // Phase 0: Strict <=48-reg (--no-soft-reg) + Splice + Shared-Core D2 sweep (fast clean descent!)
+        // Phase 0: Strict <=48-reg (--no-soft-reg) + Splice + Move 10 Hub-Insert + Shared-Core D2 sweep!
         EngineConfig cfg_strict = cfg;
         cfg_strict.enable_soft_reg = false;
-        double frac0 = run_cold_island ? 0.48 : (cfg.enable_soft_reg ? 0.58 : 1.0);
+        double frac0 = run_p2_candidate ? 0.48 : (cfg.enable_soft_reg ? 0.58 : 1.0);
         detail::IslandResult ir0 = detail::run_triwalk_island(
             pz, ctx, start_V, start_sched, cfg_strict, 0, rem_budget * frac0,
-            splitmix64(puzzle_seed ^ 0x123456789abcdef0ULL));
+            splitmix64(puzzle_seed ^ 0x123456789abcdef0ULL), extra_p_ptr);
         island_results.push_back(std::move(ir0));
 
-        // Re-check whether cold-start island is still competitive vs Phase 0's improved best!
-        const bool do_cold_p2 =
-            run_cold_island &&
-            (cold_sched.num_instructions <= static_cast<int>(island_results[0].best_len * 1.08));
+        // Choose best diverse Phase 2 seed: competitive memetic offspring preferred over cold seed!
+        const bool use_mem_p2 = has_mem_div &&
+                                (mem_div_sched.num_instructions <= island_results[0].best_len + 4);
+        const bool do_cold_p2 = !use_mem_p2 && run_cold_island &&
+                                (cold_sched.num_instructions <= static_cast<int>(island_results[0].best_len * 1.08));
+        const bool do_p2 = use_mem_p2 || do_cold_p2;
 
         // Phase 1: Soft-register (soft=50) island continuing from Phase 0's best to cross register barriers!
         double left1 = std::max(0.0, cfg.seconds_per_puzzle - detail::elapsed_sec(t0));
         if (cfg.enable_soft_reg && left1 > 0.15) {
             EngineConfig cfg_soft = cfg;
             cfg_soft.enable_soft_reg = true;
-            double b1 = do_cold_p2 ? (left1 * 0.68) : left1;
+            double b1 = do_p2 ? (left1 * 0.68) : left1;
             const auto& prev = island_results.back();
             detail::IslandResult ir1 = detail::run_triwalk_island(
                 pz, ctx, prev.best_V, prev.best_sched, cfg_soft, 1, b1,
-                splitmix64(puzzle_seed ^ 0x9e3779b97f4a7c15ULL));
+                splitmix64(puzzle_seed ^ 0x9e3779b97f4a7c15ULL), extra_p_ptr);
             island_results.push_back(std::move(ir1));
         }
 
-        // Phase 2: Multi-Scale Cold-Start Island (escapes Baseline #1's fixed-kit Horner local minimum!)
+        // Phase 2: Diverse Memetic Offspring or Multi-Scale Cold-Start Island!
         double left2 = std::max(0.0, cfg.seconds_per_puzzle - detail::elapsed_sec(t0));
-        if (do_cold_p2 && left2 > 0.25) {
-            EngineConfig cfg_cold = cfg;
-            cfg_cold.enable_soft_reg = false;
+        if (do_p2 && left2 > 0.25) {
+            EngineConfig cfg_p2 = cfg;
+            cfg_p2.enable_soft_reg = false;
             detail::IslandResult ir2 = detail::run_triwalk_island(
-                pz, ctx, cold_V, cold_sched, cfg_cold, 2, left2,
-                splitmix64(puzzle_seed ^ 0xbf58476d1ce4e5b9ULL));
+                pz, ctx,
+                use_mem_p2 ? mem_div_V : cold_V,
+                use_mem_p2 ? mem_div_sched : cold_sched,
+                cfg_p2, 2, left2,
+                splitmix64(puzzle_seed ^ 0xbf58476d1ce4e5b9ULL), extra_p_ptr);
             island_results.push_back(std::move(ir2));
         }
     } else {
-        // Parallel multi-island schedule: mix strict (--no-soft-reg), soft=50, and cold-start islands!
+        // Parallel multi-island schedule: mix strict (--no-soft-reg), soft=50, and memetic/cold islands!
         island_results.resize(static_cast<std::size_t>(n_par_islands));
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) num_threads(n_par_islands)
@@ -4366,19 +5220,23 @@ inline SolveOutcome solve_puzzle(
             if ((k % 3) == 0) {
                 icfg.enable_soft_reg = false;
                 island_results[static_cast<std::size_t>(k)] = detail::run_triwalk_island(
-                    pz, ctx, start_V, start_sched, icfg, k, rem_budget, iseed);
+                    pz, ctx, start_V, start_sched, icfg, k, rem_budget, iseed, extra_p_ptr);
             } else if ((k % 3) == 1) {
                 icfg.enable_soft_reg = cfg.enable_soft_reg;
                 island_results[static_cast<std::size_t>(k)] = detail::run_triwalk_island(
-                    pz, ctx, start_V, start_sched, icfg, k, rem_budget, iseed);
+                    pz, ctx, start_V, start_sched, icfg, k, rem_budget, iseed, extra_p_ptr);
+            } else if (has_mem_div) {
+                icfg.enable_soft_reg = false;
+                island_results[static_cast<std::size_t>(k)] = detail::run_triwalk_island(
+                    pz, ctx, mem_div_V, mem_div_sched, icfg, k, rem_budget, iseed, extra_p_ptr);
             } else if (has_cold_seed) {
                 icfg.enable_soft_reg = false;
                 island_results[static_cast<std::size_t>(k)] = detail::run_triwalk_island(
-                    pz, ctx, cold_V, cold_sched, icfg, k, rem_budget, iseed);
+                    pz, ctx, cold_V, cold_sched, icfg, k, rem_budget, iseed, extra_p_ptr);
             } else {
                 icfg.enable_soft_reg = false;
                 island_results[static_cast<std::size_t>(k)] = detail::run_triwalk_island(
-                    pz, ctx, start_V, start_sched, icfg, k, rem_budget, iseed);
+                    pz, ctx, start_V, start_sched, icfg, k, rem_budget, iseed, extra_p_ptr);
             }
         }
     }
@@ -4420,23 +5278,110 @@ inline SolveOutcome solve_puzzle(
         out.stats.rrk_tries += ir.stats.rrk_tries;
         out.stats.rrk_accepts += ir.stats.rrk_accepts;
         out.stats.rrk_improves += ir.stats.rrk_improves;
+        out.stats.hub_insert_tries += ir.stats.hub_insert_tries;
+        out.stats.hub_insert_accepts += ir.stats.hub_insert_accepts;
+        out.stats.hub_insert_improves += ir.stats.hub_insert_improves;
+        out.stats.memetic_offspring += ir.stats.memetic_offspring;
+        out.stats.memetic_accepts += ir.stats.memetic_accepts;
+        out.stats.memetic_improves += ir.stats.memetic_improves;
+        out.stats.peak48_decomp_accepts += ir.stats.peak48_decomp_accepts;
+        out.stats.backbone_rrk_tries += ir.stats.backbone_rrk_tries;
+        out.stats.backbone_rrk_accepts += ir.stats.backbone_rrk_accepts;
+        out.stats.backbone_rrk_improves += ir.stats.backbone_rrk_improves;
         out.stats.sweep_improves += ir.stats.sweep_improves;
         out.stats.soft_reg_accepts += ir.stats.soft_reg_accepts;
         out.stats.splice_saves += ir.stats.splice_saves;
         out.stats.thorough_rescues += ir.stats.thorough_rescues;
         for (const auto& lr : ir.lineages) out.lineages.push_back(lr);
 
-        if (ir.best_len < island_results[static_cast<std::size_t>(best_idx)].best_len ||
-            (ir.best_len == island_results[static_cast<std::size_t>(best_idx)].best_len &&
-             ir.best_peak < island_results[static_cast<std::size_t>(best_idx)].best_peak)) {
+        const auto& cur_best = island_results[static_cast<std::size_t>(best_idx)];
+        const bool is_better =
+            (ir.best_len < cur_best.best_len) ||
+            (ir.best_len == cur_best.best_len && ir.best_peak < cur_best.best_peak) ||
+            (cfg.enable_peak48_decomp &&
+             ir.best_len == cur_best.best_len && ir.best_peak == cur_best.best_peak &&
+             ir.best_peak >= ctx.num_registers - 1 &&
+             detail::is_peak_lex_better(ir.best_len, ir.best_peak_prof,
+                                        cur_best.best_len, cur_best.best_peak_prof, ctx.num_registers));
+        if (is_better) {
             best_idx = static_cast<int>(k);
         }
     }
-    if (best_idx == 2 && has_cold_seed) out.stats.cold_seed_won = true;
+    if (best_idx == 2 && has_mem_div) out.stats.memetic_won = true;
+    else if (best_idx == 2 && has_cold_seed) out.stats.cold_seed_won = true;
 
     auto& winner = island_results[static_cast<std::size_t>(best_idx)];
     out.best_program = std::move(winner.best_sched.program);
     out.best_values = std::move(winner.best_V);
+
+    // Move 11 Final Cross-Island Memetic Recombination (combines distinct island winners + pool parents!)
+    if (!cfg.seed_only && cfg.enable_memetic && ctx.missing_targets.size() >= 2 &&
+        (island_results.size() >= 2 || parent_pool.size() >= 2)) {
+        ClosureScratch msc;
+        std::vector<TracedParent> fin_parents;
+        std::unordered_set<uint64_t> fseen;
+
+        TracedParent wtp = trace_parent_program(ctx, out.best_program);
+        if (wtp.valid && fseen.insert(wtp.zhash).second) fin_parents.push_back(std::move(wtp));
+        for (std::size_t k = 0; k < island_results.size(); ++k) {
+            if (static_cast<int>(k) == best_idx) continue;
+            TracedParent itp = trace_parent_program(ctx, island_results[k].best_sched.program);
+            if (itp.valid && fseen.insert(itp.zhash).second) fin_parents.push_back(std::move(itp));
+        }
+        for (const auto& ep : parent_pool) {
+            if (fin_parents.size() >= 4) break;
+            if (ep.valid && fseen.insert(ep.zhash).second) fin_parents.push_back(ep);
+        }
+
+        if (fin_parents.size() >= 2) {
+            FastRng mrng(splitmix64(puzzle_seed ^ 0x5555aaaa5555aaaaULL));
+            MemeticCrossOptions fmopts;
+            fmopts.num_subset_trials = 4;
+            fmopts.max_returned = 3;
+            fmopts.max_len_slack = 0;
+            fmopts.enable_union_prune = true;
+            fmopts.enable_set_cover = true;
+            auto foff = generate_memetic_offspring(ctx, fin_parents, fmopts, msc, mrng);
+            out.stats.memetic_offspring += static_cast<uint64_t>(foff.size());
+
+            const int cur_win_len = static_cast<int>(out.best_program.size());
+            const int cur_win_pk = winner.best_peak;
+            for (const auto& off : foff) {
+                if (off.raw_len > cur_win_len) continue;
+                reg_sched::ScheduleResult fs = reg_sched::try_schedule_48(
+                    ctx.spec, off.values, 0, puzzle_seed ^ 0x77777777ULL);
+                if ((!fs.feasible || !fs.verified || fs.num_instructions >= cur_win_len) &&
+                    off.raw_len < cur_win_len) {
+                    reg_sched::ScheduleOptions ftopts;
+                    ftopts.mode = reg_sched::Mode::Thorough;
+                    ftopts.target_registers = ctx.num_registers;
+                    ftopts.early_stop_at_target = true;
+                    ftopts.allow_cross_recipes = (off.values.size() <= 320);
+                    ftopts.prune_dead_nodes = true;
+                    ftopts.minimize_peak_strictly = true;
+                    ftopts.max_recomputations = std::min(3, cur_win_len - off.raw_len - 1);
+                    ftopts.time_budget_ms = 55.0;
+                    ftopts.seed = puzzle_seed ^ 0x88888888ULL;
+                    ftopts.verify = true;
+                    reg_sched::ScheduleResult ts = reg_sched::schedule_value_set(ctx.spec, off.values, ftopts);
+                    if (ts.feasible && ts.verified &&
+                        (!fs.feasible || !fs.verified || ts.num_instructions < fs.num_instructions)) {
+                        fs = std::move(ts);
+                    }
+                }
+                if (fs.feasible && fs.verified &&
+                    (fs.num_instructions < cur_win_len ||
+                     (fs.num_instructions == cur_win_len && fs.peak_registers < cur_win_pk))) {
+                    out.best_program = std::move(fs.program);
+                    out.best_values = detail::values_from_program(ctx, out.best_program);
+                    out.stats.memetic_won = true;
+                    ++out.stats.memetic_accepts;
+                    ++out.stats.memetic_improves;
+                    break;
+                }
+            }
+        }
+    }
 
     // Never regress worse than valid fallback init program!
     DualVerifyOutcome vo = strict_verify_program(pz, out.best_program);

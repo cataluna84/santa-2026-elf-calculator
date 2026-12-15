@@ -198,9 +198,45 @@ static std::unordered_set<std::string> load_id_filter(const std::string& arg,
     return ids;
 }
 
+static std::unordered_map<std::string, std::vector<santa2026::Instruction>> load_init_csv(
+    const std::string& path) {
+    std::unordered_map<std::string, std::vector<santa2026::Instruction>> out;
+    if (path.empty()) return out;
+    std::ifstream in(path);
+    if (!in) {
+        std::cerr << "ERROR: cannot open init CSV: " << path << "\n";
+        std::exit(1);
+    }
+    std::string header_line;
+    if (!std::getline(in, header_line)) return out;
+    auto hdr = parse_csv_row(header_line);
+    int idx_id = -1, idx_prog = -1;
+    for (int i = 0; i < static_cast<int>(hdr.size()); ++i) {
+        if (hdr[i] == "id") idx_id = i;
+        else if (hdr[i] == "program") idx_prog = i;
+    }
+    if (idx_id < 0 || idx_prog < 0) {
+        std::cerr << "ERROR: missing id/program columns in init CSV: " << path << "\n";
+        std::exit(1);
+    }
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.empty()) continue;
+        auto cols = parse_csv_row(line);
+        if (static_cast<int>(cols.size()) <= std::max(idx_id, idx_prog)) continue;
+        std::vector<santa2026::Instruction> prog;
+        std::string err;
+        if (santa2026::parse_program_json(cols[idx_prog], prog, err) && !prog.empty()) {
+            out[cols[idx_id]] = std::move(prog);
+        }
+    }
+    return out;
+}
+
 static void print_usage(const char* argv0) {
     std::cerr << "Usage: " << argv0 << " [options]\n"
               << "  --puzzles <csv[,csv2]>   Input puzzle CSV(s) (required)\n"
+              << "  --init-csv <csv>         Optional warm-start submission CSV for v5 mixed/hybrid recomb\n"
               << "  --out-dir <dir>          Write per-puzzle <id>.json files\n"
               << "  --out-csv <csv>          Write submission CSV (id,program)\n"
               << "  --out-topk <jsonl>       Write diverse top-K lineages JSONL for CP-SAT recomb\n"
@@ -213,6 +249,7 @@ static void print_usage(const char* argv0) {
 
 int main(int argc, char** argv) {
     std::string puzzles_arg;
+    std::string init_csv;
     std::string out_dir;
     std::string out_csv;
     std::string out_topk;
@@ -233,6 +270,7 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--puzzles") puzzles_arg = need(a);
+        else if (a == "--init-csv") init_csv = need(a);
         else if (a == "--out-dir") out_dir = need(a);
         else if (a == "--out-csv") out_csv = need(a);
         else if (a == "--out-topk") out_topk = need(a);
@@ -298,6 +336,8 @@ int main(int argc, char** argv) {
     }
     const int eff_top_k = (top_k > 0) ? top_k : (out_topk.empty() ? 1 : 4);
 
+    auto init_progs = load_init_csv(init_csv);
+
     const size_t N = work.size();
     std::vector<struct_solver::CompiledProgram> results(N);
     std::vector<std::vector<struct_solver::CompiledProgram>> topk_results(N);
@@ -312,8 +352,11 @@ int main(int argc, char** argv) {
     #pragma omp parallel for schedule(dynamic, 1)
 #endif
     for (size_t i = 0; i < N; ++i) {
+        const std::vector<santa2026::Instruction>* init_ptr = nullptr;
+        auto it_init = init_progs.find(work[i].puzzle.id);
+        if (it_init != init_progs.end()) init_ptr = &it_init->second;
         auto vec = struct_solver::solve_puzzle_portfolio_topk(
-            work[i].puzzle, budget_ms, seed + i * 1315423911ULL, eff_top_k, verbose);
+            work[i].puzzle, budget_ms, seed + i * 1315423911ULL, eff_top_k, verbose, init_ptr);
         if (!vec.empty()) results[i] = vec[0];
         if (!out_topk.empty()) topk_results[i] = std::move(vec);
     }

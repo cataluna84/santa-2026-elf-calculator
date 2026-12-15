@@ -911,6 +911,247 @@ static void test_v4_neutral_walk_ils_and_rrk() {
     }
 }
 
+static void test_v5_hub_insert_and_d2_local() {
+    // 1. Move 10: Brand-new shared hub discovery (exact/shifted GCD + CF) & cone compression
+    {
+        triwalk::PuzzleContext ctx;
+        reg_sched::PuzzleSpec spec;
+        spec.starting_values = {3ULL, 5ULL, 7ULL, 11ULL, 13ULL};
+        // Non-existent hub H = 13 * 11 * 7 = 1001 -> H2 = 1001 * 5 = 5005 (not in K!)
+        // Wait: make H = (13 * 11) + 7 = 150? No, make H = 13 * 11 * 7 + 5 = 1006, 2-op from {13,11,7,5} -> wait 3-op: 143, 1001, 1006
+        // Better: H = 13 * 11 = 143 (1-op S1!) -> 143^2 = 20449 (2-op D2_local!)
+        // Let targets share H = 20449: T1 = 3*H + 5, T2 = 5*H - 7, T3 = 7*H + 11, T4 = 11*H - 3
+        const uint64_t H = 143ULL * 143ULL;  // 20449 (not in K, 2-op from K={3,5,7,11,13}!)
+        const uint64_t T1 = 3ULL * H + 5ULL;
+        const uint64_t T2 = 5ULL * H - 7ULL;
+        const uint64_t T3 = 7ULL * H + 11ULL;
+        const uint64_t T4 = 11ULL * H - 3ULL;
+        spec.targets = {T1, T2, T3, T4};
+        spec.value_limit = 1000000000ULL;
+        spec.num_registers = 48;
+        ctx.init(spec);
+
+        // Build an intentionally unshared 4-cone value set (each target built independently via 3-4 private ops)
+        // T1 = 61352: 11*13=143 -> no, avoid 143! Build via 5*7=35, 35*13=455, ...
+        // Actually build each target via its own private binary chain so H is NOT in cur_V!
+        auto build_chain = [&](uint64_t tv, std::vector<uint64_t>& V) {
+            // Simple valid ops from {3,5,7,11,13} without hitting H=20449:
+            // Use 1 = 11 - 10? Let's put 2 = 5 - 3, 1 = 3 - 2 in V so binary chain is always valid!
+            std::vector<uint64_t> bits;
+            uint64_t x = tv;
+            while (x > 13ULL) {
+                bits.push_back(x);
+                if ((x & 1ULL) == 0ULL) x >>= 1;
+                else x -= 1ULL;
+            }
+            for (auto it = bits.rbegin(); it != bits.rend(); ++it) V.push_back(*it);
+        };
+        std::vector<uint64_t> cur_V = {1ULL, 2ULL, 3ULL, 5ULL, 7ULL, 11ULL, 13ULL, 4ULL, 6ULL, 8ULL, 9ULL, 10ULL, 12ULL};
+        build_chain(T1, cur_V);
+        build_chain(T2, cur_V);
+        build_chain(T3, cur_V);
+        build_chain(T4, cur_V);
+        std::sort(cur_V.begin(), cur_V.end());
+        cur_V.erase(std::unique(cur_V.begin(), cur_V.end()), cur_V.end());
+
+        triwalk::ClosureScratch sc;
+        CHECK(triwalk::quench_value_set(ctx, cur_V, sc, nullptr, false),
+              "v5 Move 10 synthetic unshared value set must quench validly");
+        CHECK(std::find(cur_V.begin(), cur_V.end(), H) == cur_V.end(),
+              "v5 Move 10 synthetic cur_V must not initially contain brand-new hub H");
+
+        auto tc = triwalk::compute_target_exclusive_costs(ctx, cur_V, sc);
+        triwalk::PoolIndex pi;
+        triwalk::FullDagFactorIndex ff;
+        triwalk::FastRng rng(5001ULL);
+        triwalk::HubInsertOptions hio;
+        hio.max_targets_per_hub = 6;
+        hio.max_hubs_to_try = 8;
+        hio.max_hub_build_cost = 4;
+        hio.allow_neutral = false;
+        hio.enable_d2_local = true;
+        auto cands = triwalk::find_hub_insert_candidates(ctx, cur_V, tc, hio, sc, pi, ff, rng);
+        CHECK(!cands.empty() && cands[0].net_saving >= 4,
+              "Move 10 find_hub_insert_candidates must discover brand-new shared hub and compress >= 4 ops");
+        if (!cands.empty()) {
+            triwalk::ClosureDag cdag;
+            CHECK(triwalk::run_forward_closure(ctx, cands[0].cand_V, ctx.unique_targets, cdag, sc, true),
+                  "Move 10 candidate value set must pass exact Horn-SAT forward closure");
+        }
+    }
+
+    // 2. Move 12: Compact D2_local witness oracle (<= 16,384 entries, hash caching, 2-op/3-op witnesses)
+    {
+        triwalk::PuzzleContext ctx;
+        reg_sched::PuzzleSpec spec;
+        spec.starting_values = {3ULL, 7ULL, 11ULL, 19ULL};
+        // S1: 19*11 = 209; D2_local: 209*7 = 1463; 3-op target: 1463 + 3 = 1466
+        spec.targets = {1463ULL, 1466ULL};
+        spec.value_limit = 1000000000ULL;
+        spec.num_registers = 48;
+        ctx.init(spec);
+
+        triwalk::PoolIndex pi;
+        pi.build(ctx, spec.starting_values, spec.targets);
+        pi.ensure_d2_local(nullptr, 16384);
+        CHECK(pi.has_d2_local && pi.D2_local_map.count > 0 && pi.D2_local_map.count <= 16384,
+              "D2_local must populate compact table <= 16384 entries");
+        uint64_t u2 = 0ULL;
+        CHECK(pi.in_D2_local(1463ULL, u2) && pi.in_S1(u2),
+              "D2_local must contain 1463 = (19*11)*7 with S1 witness");
+
+        // Rebuild with enable_d2_mitm=false and enable_d2_local=true must find 2-op and 3-op witnesses!
+        triwalk::FastRng rng(5002ULL);
+        triwalk::RebuildOptions ro;
+        ro.max_cost = 3;
+        ro.enable_d2_mitm = false;
+        ro.enable_d2_local = true;
+        ro.enable_layer4 = false;
+        ro.enable_beam = false;
+        auto c2 = triwalk::rebuild_single_target(pi, 1463ULL, ro, nullptr, rng);
+        CHECK(!c2.empty() && c2[0].cost() == 2,
+              "D2_local must solve 2-op target 1463 with enable_d2_mitm=false");
+        auto c3 = triwalk::rebuild_single_target(pi, 1466ULL, ro, nullptr, rng);
+        CHECK(!c3.empty() && c3[0].cost() == 3,
+              "D2_local must solve 3-op target 1466 = 1463+3 with enable_d2_mitm=false");
+
+        // Peak-48 Decompression lexicographic tie-breaking
+        triwalk::detail::PeakProfile pa{48, 5, 2};
+        triwalk::detail::PeakProfile pb{48, 7, 1};
+        triwalk::detail::PeakProfile pc{48, 5, 1};
+        triwalk::detail::PeakProfile pd{44, 0, 0};
+        triwalk::detail::PeakProfile pe{44, 3, 0};
+        CHECK(triwalk::detail::is_peak_lex_better(100, pa, 100, pb, 48),
+              "Peak-48 lex must prefer fewer near_peak_steps at peak=48");
+        CHECK(triwalk::detail::is_peak_lex_better(100, pc, 100, pa, 48),
+              "Peak-48 lex must break near_peak ties by fewer at_peak_steps");
+        CHECK(!triwalk::detail::is_peak_lex_better(100, pd, 100, pe, 48),
+              "Peak-48 lex must NOT trigger when peak_live < num_regs - 1");
+    }
+}
+
+static void test_v5_memetic_crossover_and_backbone_rrk() {
+    // 1. Move 11: Multi-Parent Exact Sub-DAG Memetic Crossover beats both parents strictly!
+    {
+        triwalk::PuzzleRecord pz;
+        pz.id = "synth_v5_memetic";
+        pz.family = "mixed";
+        pz.spec.starting_values = {2ULL, 3ULL, 5ULL, 7ULL};
+        // Low pair: 1000000 (10^6: 10=2*5, 100=10*10, 1000=100*10, 1000000=1000*1000 -> 4 ops) & 1000003 (+3 -> 5 ops)
+        // High pair: 5764801 (7^8: 49=7^2, 2401=49^2, 5764801=2401^2 -> 3 ops) & 5764806 (+5 -> 4 ops)
+        // Optimal combined = 9 ops!
+        pz.spec.targets = {1000000ULL, 1000003ULL, 5764801ULL, 5764806ULL};
+        pz.spec.value_limit = 100000000ULL;
+        pz.spec.num_registers = 48;
+        pz.verifier_puzzle.id = pz.id;
+        pz.verifier_puzzle.registers = 48;
+        pz.verifier_puzzle.value_limit = static_cast<int64_t>(pz.spec.value_limit);
+        for (uint64_t v : pz.spec.starting_values) pz.verifier_puzzle.starting_values.push_back(static_cast<int64_t>(v));
+        for (uint64_t v : pz.spec.targets) pz.verifier_puzzle.targets.push_back(static_cast<int64_t>(v));
+
+        triwalk::PuzzleContext ctx;
+        ctx.init(pz.spec);
+        triwalk::ClosureScratch sc;
+
+        auto push_bin_chain = [](uint64_t target, std::vector<uint64_t>& V) {
+            V.push_back(1ULL);  // 3 - 2
+            std::vector<uint64_t> seq;
+            uint64_t x = target;
+            while (x > 7ULL) {
+                seq.push_back(x);
+                if ((x & 1ULL) == 0ULL) x >>= 1;
+                else x -= 1ULL;
+            }
+            for (auto it = seq.rbegin(); it != seq.rend(); ++it) V.push_back(*it);
+        };
+
+        // Parent A: optimal 5-op cone for {1000000, 1000003}, bloated binary chain (~25 ops) for {5764801, 5764806}
+        std::vector<uint64_t> V_A = {2ULL, 3ULL, 5ULL, 7ULL, 10ULL, 100ULL, 1000ULL, 1000000ULL, 1000003ULL};
+        push_bin_chain(5764801ULL, V_A);
+        V_A.push_back(5764806ULL);
+
+        // Parent B: optimal 4-op cone for {5764801, 5764806}, bloated binary chain (~22 ops) for {1000000, 1000003}
+        std::vector<uint64_t> V_B = {2ULL, 3ULL, 5ULL, 7ULL, 49ULL, 2401ULL, 5764801ULL, 5764806ULL};
+        push_bin_chain(1000000ULL, V_B);
+        V_B.push_back(1000003ULL);
+
+        CHECK(triwalk::quench_value_set(ctx, V_A, sc, nullptr, false), "Parent A must quench validly");
+        CHECK(triwalk::quench_value_set(ctx, V_B, sc, nullptr, false), "Parent B must quench validly");
+        auto sA = reg_sched::try_schedule_48(ctx.spec, V_A, 0, 101ULL);
+        auto sB = reg_sched::try_schedule_48(ctx.spec, V_B, 0, 102ULL);
+        CHECK(sA.feasible && sA.verified && sB.feasible && sB.verified,
+              "Both memetic parents must schedule cleanly under 48 regs");
+
+        auto tA = triwalk::trace_parent_program(ctx, sA.program);
+        auto tB = triwalk::trace_parent_program(ctx, sB.program);
+        CHECK(tA.valid && tB.valid, "trace_parent_program must succeed on both parents");
+        CHECK(tA.raw_len >= 18 && tB.raw_len >= 18, "both synthetic parents should have >= 18 ops");
+
+        triwalk::MemeticCrossOptions mopts;
+        mopts.num_subset_trials = 6;
+        mopts.max_returned = 6;
+        mopts.max_len_slack = 4;
+        triwalk::FastRng rng(5003ULL);
+        auto offspring = triwalk::generate_memetic_offspring(ctx, {tA, tB}, mopts, sc, rng);
+        CHECK(!offspring.empty(), "generate_memetic_offspring must produce valid offspring");
+        if (!offspring.empty()) {
+            const int min_par = std::min(tA.raw_len, tB.raw_len);
+            CHECK(offspring[0].raw_len == 9 && offspring[0].raw_len < min_par,
+                  "Memetic crossover must combine best low/high cones into optimal 9-op offspring");
+            auto sOff = reg_sched::try_schedule_48(ctx.spec, offspring[0].values, 0, 103ULL);
+            CHECK(sOff.feasible && sOff.verified && sOff.num_instructions == 9,
+                  "Memetic offspring must dual-verify at 9 instructions");
+        }
+
+        // Also test solve_puzzle with pool_programs parameter!
+        std::vector<std::vector<reg_sched::Instruction>> pool = {sB.program};
+        triwalk::EngineConfig cfg;
+        cfg.seconds_per_puzzle = 1.2;
+        cfg.enable_memetic = true;
+        cfg.seed = 5004ULL;
+        auto out = triwalk::solve_puzzle(pz, &sA.program, cfg, 5004ULL, &pool);
+        CHECK(out.stats.valid && out.verify.valid && out.stats.best_length <= 9,
+              "solve_puzzle with pool_programs must find <= 9 ops via Move 11");
+        CHECK(out.stats.memetic_offspring > 0 && out.stats.memetic_won,
+              "solve_puzzle must record memetic_offspring and memetic_won");
+    }
+
+    // 2. Move 13: Deep K=4..6 Shared-Backbone R&R full integration test on 6-target shared puzzle
+    {
+        triwalk::PuzzleRecord pz;
+        pz.id = "synth_v5_backbone6";
+        pz.family = "shared";
+        pz.spec.starting_values = {3ULL, 5ULL, 7ULL, 11ULL, 13ULL};
+        const uint64_t H = 13ULL * 11ULL * 7ULL;  // 1001
+        const uint64_t H2 = H * H;                // 1002001
+        pz.spec.targets = {
+            H2 - 13ULL, H2 + 11ULL, H2 * 3ULL + 7ULL,
+            H2 * 5ULL - 3ULL, H2 * 7ULL + 5ULL, H2 * 11ULL - 7ULL
+        };
+        pz.spec.value_limit = 100000000000ULL;
+        pz.spec.num_registers = 48;
+        pz.verifier_puzzle.id = pz.id;
+        pz.verifier_puzzle.registers = 48;
+        pz.verifier_puzzle.value_limit = static_cast<int64_t>(pz.spec.value_limit);
+        for (uint64_t v : pz.spec.starting_values) pz.verifier_puzzle.starting_values.push_back(static_cast<int64_t>(v));
+        for (uint64_t v : pz.spec.targets) pz.verifier_puzzle.targets.push_back(static_cast<int64_t>(v));
+
+        triwalk::EngineConfig cfg;
+        cfg.seconds_per_puzzle = 2.0;
+        cfg.enable_hub_insert = true;
+        cfg.enable_memetic = true;
+        cfg.enable_d2_local = true;
+        cfg.enable_peak48_decomp = true;
+        cfg.enable_backbone_rrk = true;
+        cfg.seed = 5005ULL;
+        auto out = triwalk::solve_puzzle(pz, nullptr, cfg, 5005ULL);
+        CHECK(out.stats.valid && out.verify.valid && out.verify.peak_live_regs <= 48,
+              "v5 6-target shared-backbone solve must pass dual verify with peak <= 48");
+        CHECK(out.stats.hub_insert_tries > 0, "Move 10 Hub-Insert must fire in v5 solve");
+        CHECK(out.stats.backbone_rrk_tries > 0, "Move 13 Backbone R&R must fire on 6-target shared puzzle");
+    }
+}
+
 int main() {
     std::cerr << "[1] forward_closure_and_quench\n" << std::flush;
     test_forward_closure_and_quench();
@@ -940,6 +1181,10 @@ int main() {
     test_v4_cross_merge_braider();
     std::cerr << "[14] v4_neutral_walk_ils_and_rrk\n" << std::flush;
     test_v4_neutral_walk_ils_and_rrk();
+    std::cerr << "[15] v5_hub_insert_and_d2_local\n" << std::flush;
+    test_v5_hub_insert_and_d2_local();
+    std::cerr << "[16] v5_memetic_crossover_and_backbone_rrk\n" << std::flush;
+    test_v5_memetic_crossover_and_backbone_rrk();
 
     std::cout << "test_triwalk: " << g_passed << " passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;
