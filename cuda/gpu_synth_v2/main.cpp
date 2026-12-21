@@ -22,6 +22,8 @@ void print_usage(const char* prog) {
         << "  --ids <file|json|list>      Puzzle IDs (JSON, text file, or comma list)\n"
         << "  --out-dir <dir>             Output directory for per-puzzle <id>.json files\n"
         << "  --out-csv <csv>             Output submission CSV (id,program)\n"
+        << "  --emit-elites-dir <dir>     Optional output directory for elite_0.csv .. elite_{k-1}.csv\n"
+        << "  --top-k <int>               Number of distinct compacted elites to retain (default: 1)\n"
         << "  --bench-json <json>         Output detailed benchmark JSON summary\n"
         << "  --seconds-per-puzzle <f>    Time budget per puzzle in seconds (default: 30.0)\n"
         << "  --bloom-mb <int>            128-bit Blocked Bloom VRAM in MiB (default: 2048; supports 2048/4096/6144)\n"
@@ -66,6 +68,7 @@ void write_bench_json(
     out << "  \"device\": \"" << device_name << "\",\n";
     out << "  \"bloom_mb\": " << bloom_mb << ",\n";
     out << "  \"seconds_per_puzzle\": " << cfg.seconds_per_puzzle << ",\n";
+    out << "  \"top_k\": " << cfg.top_k << ",\n";
     out << "  \"summary\": {\n";
     out << "    \"puzzles\": " << results.size() << ",\n";
     out << "    \"valid\": " << valid_count << ",\n";
@@ -111,6 +114,14 @@ void write_bench_json(
         for (int s = 0; s < gpu_synth_v2::kNumProbeSources; ++s) {
             out << r.best_src_counts[static_cast<size_t>(s)] << (s + 1 < gpu_synth_v2::kNumProbeSources ? "," : "");
         }
+        out << "],\"elite_lengths\":[";
+        for (size_t k = 0; k < r.elite_lengths.size(); ++k) {
+            out << r.elite_lengths[k] << (k + 1 < r.elite_lengths.size() ? "," : "");
+        }
+        out << "],\"elite_peaks\":[";
+        for (size_t k = 0; k < r.elite_peaks.size(); ++k) {
+            out << r.elite_peaks[k] << (k + 1 < r.elite_peaks.size() ? "," : "");
+        }
         out << "],"
             << "\"elapsed_sec\":" << r.elapsed_sec
             << "}" << (i + 1 < results.size() ? "," : "") << "\n";
@@ -127,6 +138,7 @@ int main(int argc, char** argv) {
     std::string ids_spec;
     std::string out_dir;
     std::string out_csv;
+    std::string emit_elites_dir;
     std::string bench_json;
     gpu_synth_v2::SynthConfig cfg;
 
@@ -147,6 +159,8 @@ int main(int argc, char** argv) {
         else if (a == "--ids") ids_spec = need_val("--ids");
         else if (a == "--out-dir") out_dir = need_val("--out-dir");
         else if (a == "--out-csv") out_csv = need_val("--out-csv");
+        else if (a == "--emit-elites-dir") emit_elites_dir = need_val("--emit-elites-dir");
+        else if (a == "--top-k") cfg.top_k = std::max(1, std::stoi(need_val("--top-k")));
         else if (a == "--bench-json") bench_json = need_val("--bench-json");
         else if (a == "--seconds-per-puzzle") cfg.seconds_per_puzzle = std::stod(need_val("--seconds-per-puzzle"));
         else if (a == "--bloom-mb") cfg.bloom_mb = std::stoi(need_val("--bloom-mb"));
@@ -188,6 +202,8 @@ int main(int argc, char** argv) {
 
     std::vector<gpu_synth_v2::PuzzleResult> results;
     std::unordered_map<std::string, std::vector<santa2026::Instruction>> prog_map;
+    std::vector<std::unordered_map<std::string, std::vector<santa2026::Instruction>>> elite_prog_maps(
+        static_cast<size_t>(std::max(1, cfg.top_k)));
     std::vector<std::string> valid_ids;
 
     int total_ops = 0, total_targets = 0;
@@ -221,6 +237,15 @@ int main(int argc, char** argv) {
                 gpu_synth_v2::io::write_program_json_file(out_dir, r.id, r.program);
             }
             prog_map[r.id] = r.program;
+            for (size_t k = 0; k < elite_prog_maps.size(); ++k) {
+                if (k < r.elite_programs.size()) {
+                    elite_prog_maps[k][r.id] = r.elite_programs[k];
+                } else if (!r.elite_programs.empty()) {
+                    elite_prog_maps[k][r.id] = r.elite_programs[0];
+                } else {
+                    elite_prog_maps[k][r.id] = r.program;
+                }
+            }
             valid_ids.push_back(r.id);
         }
         results.push_back(std::move(r));
@@ -228,6 +253,14 @@ int main(int argc, char** argv) {
 
     if (!out_csv.empty()) {
         gpu_synth_v2::io::write_submission_csv(out_csv, valid_ids, prog_map);
+    }
+    if (!emit_elites_dir.empty()) {
+        namespace fs = std::filesystem;
+        fs::create_directories(emit_elites_dir);
+        for (size_t k = 0; k < elite_prog_maps.size(); ++k) {
+            fs::path ep = fs::path(emit_elites_dir) / ("elite_" + std::to_string(k) + ".csv");
+            gpu_synth_v2::io::write_submission_csv(ep.string(), valid_ids, elite_prog_maps[k]);
+        }
     }
     if (!bench_json.empty()) {
         write_bench_json(bench_json, cfg, engine.device_name(), engine.bloom_mb(), results);

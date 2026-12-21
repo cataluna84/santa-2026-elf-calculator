@@ -23,6 +23,7 @@ struct SynthConfig {
     bool enable_p3c = true;
     bool enable_bilin_peel = true;
     bool verbose = false;
+    int top_k = 1;
 };
 
 struct PuzzleResult {
@@ -54,6 +55,9 @@ struct PuzzleResult {
     uint64_t total_bilin_raw_hits = 0;
     std::array<int, kNumProbeSources> best_src_counts{};
     std::vector<santa2026::Instruction> program;
+    std::vector<std::vector<santa2026::Instruction>> elite_programs;
+    std::vector<int> elite_lengths;
+    std::vector<int> elite_peaks;
 };
 
 class SynthEngine {

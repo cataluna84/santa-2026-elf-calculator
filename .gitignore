@@ -76,6 +76,36 @@ cuda/rolling_synth/rolling_synth
 cuda/rolling_synth/test_rolling_synth
 cuda/rolling_synth_v4/rolling_synth_v4
 cuda/rolling_synth_v4/test_rolling_synth_v4
+cpp/d3_rolling_synth/d3_rolling_synth
+cpp/d3_rolling_synth/test_d3_rolling_synth
+cpp/d3_warm_collapse/d3_warm_collapse
+cpp/d3_warm_collapse/test_d3_warm_collapse
+cpp/dag_sa_lns/dag_sa_lns
+cpp/dag_sa_lns/test_dag_sa_lns
+cpp/joint_beam_synth/joint_beam_synth
+cpp/joint_beam_synth/test_joint_beam_synth
+cpp/min_peak_sched/min_peak_sched
+cpp/min_peak_sched/test_min_peak_sched
+cpp/struct_inv/struct_inv
+cpp/struct_inv/test_struct_inv
+cpp/struct_lns_v2/struct_lns_v2
+cpp/struct_lns_v2/test_struct_lns_v2
+cpp/triwalk_v9/triwalk_v9
+cpp/triwalk_v9/triwalk_cli
+cpp/triwalk_v9/test_triwalk
+cpp/triwalk_v9/test_triwalk_v9
+cpp/triwalk_v10/triwalk_v10
+cpp/triwalk_v10/triwalk_cli
+cpp/triwalk_v10/test_triwalk
+cpp/triwalk_v10/test_triwalk_v10
+cuda/beam_mitm_gpu/beam_mitm_gpu
+cuda/beam_mitm_gpu/test_beam_mitm_gpu
+cuda/bilinear_mitm_v4/bilinear_mitm_v4
+cuda/bilinear_mitm_v4/test_bilinear_mitm_v4
+cuda/bilinear_mitm_v5/bilinear_mitm_v5
+cuda/bilinear_mitm_v5/test_bilinear_mitm_v5
+cuda/cosynth_gpu/cosynth_gpu
+cuda/cosynth_gpu/test_cosynth_gpu
 
 # Unfinished experimental prototypes
 cuda/bilinear_mitm/

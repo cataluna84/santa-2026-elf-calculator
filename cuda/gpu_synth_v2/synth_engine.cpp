@@ -35,6 +35,18 @@ double bank_jaccard(const Bank& a, const Bank& b) {
     return (uni > 0) ? (static_cast<double>(inter) / static_cast<double>(uni)) : 1.0;
 }
 
+bool programs_equal(
+    const std::vector<santa2026::Instruction>& a,
+    const std::vector<santa2026::Instruction>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t k = 0; k < a.size(); ++k) {
+        if (a[k].op != b[k].op || a[k].i != b[k].i || a[k].j != b[k].j || a[k].d != b[k].d) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool elite_better(const EliteRollout& x, const EliteRollout& y, int peak_cap) {
     bool x_ok = (x.peak_live_regs <= peak_cap);
     bool y_ok = (y.peak_live_regs <= peak_cap);
@@ -114,6 +126,9 @@ PuzzleResult SynthEngine::solve_puzzle(const santa2026::Puzzle& puzzle) {
         res.valid = true;
         res.length = 0;
         res.peak_live_regs = 0;
+        res.elite_programs.emplace_back();
+        res.elite_lengths.push_back(0);
+        res.elite_peaks.push_back(0);
         return res;
     }
 
@@ -160,7 +175,8 @@ PuzzleResult SynthEngine::solve_puzzle(const santa2026::Puzzle& puzzle) {
     const double explore_budget = search_budget * 0.24;
 
     std::vector<EliteRollout> elites;
-    const size_t kMaxElites = 8;
+    const size_t want_k = static_cast<size_t>(std::max(1, cfg_.top_k));
+    const size_t kMaxElites = std::max<size_t>(8, want_k * 2);
 
     RollingRolloutResult best_roll;
     Bank best_init_bank;
@@ -339,14 +355,24 @@ PuzzleResult SynthEngine::solve_puzzle(const santa2026::Puzzle& puzzle) {
         ++rollout;
     }
 
-    // Phase 3: Thorough reg_sched compaction (target_registers = 44) on top 3 diverse elites!
-    size_t n_pol = std::min<size_t>(elites.size(), 3);
+    // Phase 3: Thorough reg_sched compaction (target_registers = 44) on top diverse elites!
+    size_t n_pol = std::min<size_t>(elites.size(), std::max<size_t>(3, want_k));
+    const double pol_deadline = total_budget + (want_k > 1 ? 1.5 : 0.5);
     for (size_t e = 0; e < n_pol; ++e) {
-        if (e > 0 && elapsed_sec() >= total_budget + 0.5) break;
+        if (e > 0 && elapsed_sec() >= pol_deadline) break;
         std::vector<santa2026::Instruction> comp_prog;
         int comp_peak = 99;
         if (compact_with_reg_sched(puzzle, elites[e].program, /*thorough=*/true, rng(), comp_prog, comp_peak)) {
             int clen = static_cast<int>(comp_prog.size());
+            bool cur_ok = (elites[e].peak_live_regs <= peak_cap);
+            bool new_ok = (comp_peak <= peak_cap);
+            if ((new_ok && !cur_ok) ||
+                (new_ok == cur_ok && (clen < elites[e].length ||
+                                      (clen == elites[e].length && comp_peak < elites[e].peak_live_regs)))) {
+                elites[e].length = clen;
+                elites[e].peak_live_regs = comp_peak;
+                elites[e].program = comp_prog;
+            }
             if (comp_peak <= peak_cap && (clen < best_len || (clen == best_len && comp_peak < best_peak))) {
                 best_len = clen;
                 best_peak = comp_peak;
@@ -355,20 +381,72 @@ PuzzleResult SynthEngine::solve_puzzle(const santa2026::Puzzle& puzzle) {
         }
     }
 
-    if (!best_prog.empty()) {
-        auto vr = santa2026::verify_program(puzzle, best_prog, true);
+    struct VerifiedElite {
+        int length = 0;
+        int peak_live_regs = 0;
+        std::vector<santa2026::Instruction> program;
+    };
+    std::vector<VerifiedElite> verified_cands;
+    verified_cands.reserve(elites.size() + 1);
+
+    auto try_add_verified = [&](const std::vector<santa2026::Instruction>& prog) {
+        if (prog.empty()) return;
+        auto vr = santa2026::verify_program(puzzle, prog, true);
         if (vr.valid && vr.peak_live_regs <= puzzle.registers) {
-            res.valid = true;
-            res.length = vr.length;
-            res.peak_live_regs = vr.peak_live_regs;
-            res.best_bank_size = best_init_bank.size();
-            res.best_used_bank_ops = best_roll.init_bank_ops;
-            res.best_sharing_saved = best_roll.sharing_saved_ops;
-            res.best_fallback_targets = best_roll.fallback_targets;
-            res.best_t2t_bilin_targets = best_roll.t2t_bilin_targets;
-            res.best_bank_family = static_cast<int>(best_family);
-            res.best_src_counts = best_roll.src_counts;
-            res.program = std::move(best_prog);
+            verified_cands.push_back(VerifiedElite{vr.length, vr.peak_live_regs, prog});
+        }
+    };
+
+    try_add_verified(best_prog);
+    for (const auto& ee : elites) {
+        try_add_verified(ee.program);
+    }
+
+    std::stable_sort(
+        verified_cands.begin(), verified_cands.end(),
+        [peak_cap](const VerifiedElite& x, const VerifiedElite& y) {
+            bool x_ok = (x.peak_live_regs <= peak_cap);
+            bool y_ok = (y.peak_live_regs <= peak_cap);
+            if (x_ok != y_ok) return x_ok;
+            if (x.length != y.length) return x.length < y.length;
+            return x.peak_live_regs < y.peak_live_regs;
+        });
+
+    std::vector<VerifiedElite> distinct_elites;
+    distinct_elites.reserve(want_k);
+    for (auto& vc : verified_cands) {
+        bool dup = false;
+        for (const auto& kept : distinct_elites) {
+            if (programs_equal(vc.program, kept.program)) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            distinct_elites.push_back(std::move(vc));
+            if (distinct_elites.size() >= want_k) break;
+        }
+    }
+
+    if (!distinct_elites.empty()) {
+        res.valid = true;
+        res.length = distinct_elites[0].length;
+        res.peak_live_regs = distinct_elites[0].peak_live_regs;
+        res.best_bank_size = best_init_bank.size();
+        res.best_used_bank_ops = best_roll.init_bank_ops;
+        res.best_sharing_saved = best_roll.sharing_saved_ops;
+        res.best_fallback_targets = best_roll.fallback_targets;
+        res.best_t2t_bilin_targets = best_roll.t2t_bilin_targets;
+        res.best_bank_family = static_cast<int>(best_family);
+        res.best_src_counts = best_roll.src_counts;
+        res.program = distinct_elites[0].program;
+        res.elite_programs.reserve(distinct_elites.size());
+        res.elite_lengths.reserve(distinct_elites.size());
+        res.elite_peaks.reserve(distinct_elites.size());
+        for (auto& de : distinct_elites) {
+            res.elite_lengths.push_back(de.length);
+            res.elite_peaks.push_back(de.peak_live_regs);
+            res.elite_programs.push_back(std::move(de.program));
         }
     }
 

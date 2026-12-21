@@ -22,20 +22,23 @@ Built with **C++20**, **CUDA (`sm_75`)**, **Python (OR-Tools CP-SAT, NumPy, SciP
 | Waves 8–10 (`Triwalk v5` + `GPU-Synth v1` + `CP-SAT`) | 143,049 | 5.317 | 0.0960× | — | Memetic crossover, Peak-48 decompression, CUDA `GPU-Synth` (`<=55b`), offline OR-Tools |
 | Waves 11–13 (`GPU-Synth v2 60b` + `Rolling-Synth v3` + `Triwalk v6`) | 141,880 | 5.274 | 0.0952× | — | 60-bit scale-matched bilinear GPU oracle, 42–44-reg rolling pool, `Triwalk v6` (`shared+mult` `-403`) |
 | Waves 14–15 (`Rolling-Synth v3.1` + `CF-PairHub` + `TW6 IndMix397`) | 141,439 | 5.258 | 0.0949× | — | Live Kaggle LB verified `141,576` (`-15,381` vs prev), `shard-00` `-293`, `IndMix397` `-134` |
-| Waves 16–17 (`Triwalk v7/v8` Exact-`D2` + `Rolling-Synth v3.1 s1`) | **140,998** | **5.241** | **0.0946×** | — | Implicit zero-RAM `~103M` `D2(V_rem)` oracle (`Move 17/17B-rev/18`), `shard-01` `-235`, `TW7 474p` `-123` |
+| Waves 16–17 (`Triwalk v7/v8` Exact-`D2` + `Rolling-Synth v3.1 s1`) | 140,998 | 5.241 | 0.0946× | — | Implicit zero-RAM `~103M` `D2(V_rem)` oracle (`Move 17/17B-rev/18`), `shard-01` `-235`, `TW7 474p` `-123` |
+| Waves 19–21 (`Bilinear-MITM v4/v5` + `Triwalk v9` + `MinPeakSched`) | 138,983 | 5.166 | 0.0933× | — | 8 GiB `D2/D3` blocked Bloom GPU `BM v4/v5-Lean`, `Triwalk v9` soft-cap rescue, `pk48` 53→11 (`138,983` live ref `60202815`) |
+| Wave 22 (`StructInv` Exact Generator-Inversion + Cold-Basin Harvest) | 138,675 | 5.155 | 0.0930× | — | Zero-GPU disjoint structural basins + `Triwalk v9` (`-308` ops across 105 puzzles; live Kaggle LB ref `60216021`) |
+| Wave 23 (`Beam-MITM GPU` Multi-Step Backward Peel + Full-`D2` Stream) | **138,669** | **5.155** | **0.0930×** | — | Zero-truncation `D2` Bloom, 6-op backward peel beam, 100% `D2` streaming & 2-target `pair_ripout` (`-6` ops on 60b pilot) |
 
-**Total Reduction:** **`-1,349,381` ops (`-90.5%`)** vs official sample baseline, **`-36,091` ops (`-20.4%`)** vs Clean-Room Baseline #1, **`-15,959` ops** vs Wave 3 live submission (`141,576` verified live on Kaggle LB, ref `59877013`).
+**Total Reduction:** **`-1,351,710` ops (`-90.7%`)** vs official sample baseline, **`-38,420` ops (`-21.7%`)** vs Clean-Room Baseline #1, **`-18,288` ops** vs Wave 3 live submission (`138,675` verified live on Kaggle LB, ref `60216021`).
 
-### Per-Family Breakdown at Clean-Room Head (`140,998` ops)
+### Per-Family Breakdown at Clean-Room Head (`138,669` ops)
 
 | Puzzle Family | Puzzles | Targets | Total Ops | Ops / Target | Peak-48 Count | Primary Solvers |
 |---|---:|---:|---:|---:|---:|---|
 | `tiny` | 16 | 45 | 57 | 1.267 | 0 | Exact BFS / `Constructor` |
-| `multiplicative` | 229 | 6,058 | 21,113 | 3.485 | 0 | `StructSolver v3–v6` + `Triwalk v6` + `CP-SAT` |
-| `shared` | 281 | 7,584 | 28,453 | 3.751 | 0 | `StructSolver v3–v6` + `Triwalk v6` + `CP-SAT` |
-| `mixed` | 232 | 6,405 | 40,874 | 6.382 | 6 | `GPU-Synth v1/v2` + `Rolling-Synth v3` + `Triwalk v6–v8` |
-| `independent` | 242 | 6,809 | 50,501 | 7.417 | 47 | `GPU-Synth v1/v2` + `Rolling-Synth v3` + `Triwalk v7/v8` |
-| **Total (`scored`)** | **1,000** | **26,902** | **140,998** | **5.241** | **53** | **All 1,000/1,000 strictly valid (`max_len=317/4096`, `max_bytes=4,570`)** |
+| `multiplicative` | 229 | 6,058 | 20,838 | 3.440 | 0 | `StructInv` + `StructSolver v3–v6` + `Triwalk v9` + `CP-SAT` |
+| `shared` | 281 | 7,584 | 27,973 | 3.688 | 0 | `StructInv` + `StructSolver v3–v6` + `Triwalk v9` + `CP-SAT` |
+| `mixed` | 232 | 6,405 | 40,300 | 6.292 | 4 | `Bilinear-MITM v4/v5` + `Beam-MITM GPU` + `StructInv` + `Triwalk v9` |
+| `independent` | 242 | 6,809 | 49,501 | 7.270 | 10 | `Bilinear-MITM v4/v5` + `Beam-MITM GPU` + `GPU-Synth v2` + `Triwalk v9` |
+| **Total (`scored`)** | **1,000** | **26,902** | **138,669** | **5.155** | **14** | **All 1,000/1,000 strictly valid (`max_len=309/4096`, `max_bytes=4,431`)** |
 
 ---
 
@@ -76,7 +79,11 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete technical deep
 | **GPU-Synth v1 & v2 (60b)** | `cuda/gpu_synth/`, `cuda/gpu_synth_v2/` | CUDA C++20 (`sm_75`) | Multi-tier evolutionary bank synthesis + 60-bit scale-matched bilinear quotient-residue GPU oracle (`T = q*x ± r`), 4 GiB blocked Bloom filter, watchdog-safe chunking |
 | **Rolling-Synth v3 & v4 Hyper-MITM** | `cuda/rolling_synth/`, `cuda/rolling_synth_v4/` | CUDA C++20 (`sm_75`) | 42–44-register rolling live-pool GPU synthesizer (`peak_live <= 47`); v4 adds 6 GiB Bloom, full streaming 7-op `D3 ± D3` / `D3 * D3`, 4M-entry `D3` buffer + streaming 8-op `D4 ± D3`, and warm-prefix checkpoint resynthesis |
 | **Triwalk v5 / v6 / v7 / v8** | `cpp/triwalk/`, `cpp/triwalk_v6/`, `cpp/triwalk_v7/`, `cpp/triwalk_v8/` | C++20 / pthreads | Memetic crossover (Move 11), Peak-48 decompression (Move 12), `Off1×Off1` 3-op MITM / internal LLL / mid-tree R&R (v6), **Implicit Zero-RAM Exact-`D2(V_rem)` Bilinear Oracle** (`Move 17/17B-rev/17D` over `~103M` values in `~1.5 µs`) + 2-target CF shared-hub rebuild (`Move 18`), `222/222` ASan+UBSan passing |
-| **Research Prototypes** | `cpp/struct_solver_v6/`, `cpp/cf_pairhub/`, `cpp/horner_mitm/` | C++20 | Euclidean/LLL algebraic hubs (v6), recursive 2-level continued-fraction pair-hub synthesizer (`CF-PairHub`), and multi-stage backward Horner MITM (`Horner-MITM`) — all ASan+UBSan verified with matched causal controls |
+| **Bilinear-MITM v4 & v5-Lean** | `cuda/bilinear_mitm_v4/`, `cuda/bilinear_mitm_v5/` | CUDA C++20 (`sm_75`) | 8 GiB 128-bit blocked `D2`/`D3` Bloom GPU bilinear & Dense-K5 / Exact-Div K5 Dual oracle with async Pollard-Rho, soft-reg-cap, and multi-target backward hub collision |
+| **Beam-MITM GPU** | `cuda/beam_mitm_gpu/` | CUDA C++20 (`sm_75`) | Zero-truncation 8 GiB `D2`/`D3` Bloom, GPU-parallel 6-op multi-step backward Horner peel beam (`W=65k`), 100% full-`D2` streaming (`D2±D2`, `D2*K±D2`), 2-target `pair_ripout`, and clean-slate Cold growing-DAG probe |
+| **StructInv (Exact Generator-Inversion)** | `cpp/struct_inv/` | C++20 / OpenMP | First-principles latent atom + binary/NAF-prefix chain + target-Steiner compiler (`shared`), smooth-factor vector-chain + exact-div (`mult`), and bounded-slack `Warm-Hub-Inject` (`-308` ops at `0.0h` GPU) |
+| **Triwalk v9 / v10 & MinPeakSched** | `cpp/triwalk_v9/`, `cpp/triwalk_v10/`, `cpp/min_peak_sched/` | C++20 / OpenMP | Soft-cap register rescue (`Triwalk v9`), pair collapse (`v10`), and standalone multi-heuristic minimum-peak register scheduler (`MinPeakSched`, cutting `pk48` from `53 -> 11`) |
+| **Wave 19–22 Diagnostic & Research Prototypes** | `cpp/struct_solver_v6/`, `cpp/cf_pairhub/`, `cpp/horner_mitm/`, `cpp/dag_sa_lns/`, `cpp/d3_rolling_synth/`, `cpp/d3_warm_collapse/`, `cpp/joint_beam_synth/`, `cpp/struct_lns_v2/`, `cuda/cosynth_gpu/` | C++20 / CUDA | Matched causal ablation prototypes (Non-Monotone Whole-DAG SA + Cone LNS, `D3` Rolling/Warm Collapse, Joint Beam, `Struct-LNS v2`, `CoSynth-GPU`) — all ASan+UBSan / GPU unit-tested |
 | **W&B Telemetry** | `src/wandb_logger.py` | Python / W&B | Automatic `.env` loading, zero secret leakage, auto-disabled during unit tests, wired across eval/store/CP-SAT (`15/15` Python tests passing) |
 
 ---

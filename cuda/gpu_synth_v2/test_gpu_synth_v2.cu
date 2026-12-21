@@ -242,6 +242,7 @@ void test_gpu_real_puzzles_peak44() {
     cfg.seconds_per_puzzle = 4.0;
     cfg.bloom_mb = 2048;
     cfg.seed = 12345ULL;
+    cfg.top_k = 3;
     SynthEngine engine(cfg);
 
     for (const auto& pid : test_ids) {
@@ -252,6 +253,38 @@ void test_gpu_real_puzzles_peak44() {
         assert(res.valid);
         assert(res.peak_live_regs <= 44);
         assert(res.banks_evaluated >= 4);
+        assert(!res.elite_programs.empty() && res.elite_programs.size() <= 3);
+        assert(res.elite_programs.size() == res.elite_lengths.size());
+        assert(res.elite_programs.size() == res.elite_peaks.size());
+        assert(res.elite_programs[0].size() == res.program.size());
+        for (size_t k = 0; k < res.program.size(); ++k) {
+            assert(res.elite_programs[0][k].op == res.program[k].op &&
+                   res.elite_programs[0][k].i == res.program[k].i &&
+                   res.elite_programs[0][k].j == res.program[k].j &&
+                   res.elite_programs[0][k].d == res.program[k].d);
+        }
+        for (size_t e = 0; e < res.elite_programs.size(); ++e) {
+            auto evr = santa2026::verify_program(puz, res.elite_programs[e], true);
+            assert(evr.valid);
+            assert(evr.peak_live_regs <= puz.registers);
+            assert(evr.length == res.elite_lengths[e]);
+            assert(evr.peak_live_regs == res.elite_peaks[e]);
+            for (size_t f = 0; f < e; ++f) {
+                bool same = (res.elite_programs[e].size() == res.elite_programs[f].size());
+                if (same) {
+                    for (size_t k = 0; k < res.elite_programs[e].size(); ++k) {
+                        if (res.elite_programs[e][k].op != res.elite_programs[f][k].op ||
+                            res.elite_programs[e][k].i != res.elite_programs[f][k].i ||
+                            res.elite_programs[e][k].j != res.elite_programs[f][k].j ||
+                            res.elite_programs[e][k].d != res.elite_programs[f][k].d) {
+                            same = false;
+                            break;
+                        }
+                    }
+                }
+                assert(!same);
+            }
+        }
 
         auto vr = santa2026::verify_program(puz, res.program, true);
         assert(vr.valid);

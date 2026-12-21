@@ -1,0 +1,1478 @@
+#!/usr/bin/env python3
+"""Prepare TASK-75 BM v4-Lean (Soft-Reg-Cap <= 54) sweep across ALL remaining untouched
+scored ind+mix puzzles with max_bits >= 46 that were NOT covered by TASK-74
+(155 puzzles, frozen from init_140094.csv minus runs/bm_v4_lean_pk46/bm_v4_lean_pk46_best.csv),
+push strictly PRIVATE Kaggle dataset cataluna84/santa-2026-bm-v4-lean-unseen46-60b, and launch
+2 concurrent strictly PRIVATE Kaggle 2x Tesla T4 GPU kernels:
+  - Step 0: Remote 0-warning build of cuda/bilinear_mitm_v4 (sm_75) + cpp/triwalk_v8;
+            Shard 0 executes ./test_bilinear_mitm_v4 (100% PASS required before Stage 1).
+  - Stage 1 (2x T4 parallel, CUDA_VISIBLE_DEVICES=0 and 1):
+      bilinear_mitm_v4 --warm-only --lean --cold-restarts 0 --seconds-per-puzzle 50
+                       --bloom-mb 8192 --gpus 1 --gpu 0 --k7-mode fast
+      (2 checkpointed sub-batches per GPU)
+  - Stage 2 (4-core CPU on the same Kaggle kernel right after Stage 1):
+      triwalk_v8 --no-internal-lll --no-midtree-rr --no-mitm3 --seconds-per-puzzle 40 --threads 4
+      seeded from min(init_140094, bm4_lean) with --pool-csvs containing init_140094,
+      bm4_lean, and 4 diverse parent CSVs (2 checkpointed sub-batches)
+  - Strict per-puzzle monotone min(init_140094, bm4_lean, tw8).
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import shutil
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from kaggle_ops.common import (
+    COMPETITION_SLUG,
+    DEFAULT_GENERATED_DIR,
+    WORKSPACE_ROOT,
+    enforce_private_kernel_metadata,
+    get_quota_summary,
+    get_username,
+    slugify_title_from_slug,
+    verify_kernel_private_on_server,
+)
+from kaggle_ops.package_dataset import build_staged_dataset, push_private_dataset
+from kaggle_ops.worker_template import render_worker_script
+from src.verifier import load_puzzles, verify_program
+
+csv.field_size_limit(16 * 1024 * 1024)
+
+DATASET_SLUG = "santa-2026-bm-v4-lean-unseen46-60b"
+DATASET_TITLE = "Santa 2026 BM v4 Lean Unseen 46-60b Bundle"
+BATCH_ID = "bm_v4_lean_unseen46_60b"
+KERNEL_PREFIX = "santa-2026-bm-v4-lean-unseen46-60b-shard"
+
+RUN_DIR = WORKSPACE_ROOT / "runs/bm_v4_lean_unseen46_60b"
+INIT_SNAP_CSV = RUN_DIR / "init_140094.csv"
+SHARDS_JSON = RUN_DIR / "unseen46_60b_shards.json"
+MANIFEST_PATH = RUN_DIR / "batch_manifest.json"
+
+SNAP_DIR = WORKSPACE_ROOT / "kaggle_ops/staging/bm_v4_lean_unseen46_60b_snapshot"
+WARMSTART_SRC = WORKSPACE_ROOT / "submissions/cleanroom_wave8_current.csv"
+PUZZLES_CSV = WORKSPACE_ROOT / "data/puzzles.csv"
+SCORED_META_PATH = WORKSPACE_ROOT / "benchmarks/scored_metadata.json"
+COVERED_CSV = WORKSPACE_ROOT / "runs/bm_v4_lean_pk46/bm_v4_lean_pk46_best.csv"
+
+DIVERSE_POOL_SOURCES = [
+    ("pool_bm3_tw8_60b137.csv", WORKSPACE_ROOT / "runs/bm3_tw8_60b137/bm3_tw8_60b137_best.csv"),
+    ("pool_bm3_tw8_le55b337.csv", WORKSPACE_ROOT / "runs/bm3_tw8_le55b337/bm3_tw8_le55b337_best.csv"),
+    ("pool_tw8_indmix428.csv", WORKSPACE_ROOT / "runs/kaggle_tw8_indmix428/tw8_indmix428_best.csv"),
+    ("pool_rolling_synth_337.csv", WORKSPACE_ROOT / "runs/bm_v4_lean_unseen46_60b/pool_rolling_synth_337.csv"),
+]
+
+WORKER_RUNNER_SRC = r'''#!/usr/bin/env python3
+"""Private Kaggle 2x Tesla T4 GPU worker runner for TASK-75 (BM v4-Lean):
+  Step 0:  0-warning build of cuda/bilinear_mitm_v4 (sm_75) + cpp/triwalk_v8;
+           Shard 0 runs ./test_bilinear_mitm_v4 (100% PASS gate).
+  Stage 1: bilinear_mitm_v4 (--warm-only --lean, 50s/p, 8192 MiB Bloom, Soft-Reg-Cap <= 54 ON,
+           2 parallel T4 GPUs, 2 checkpointed sub-batches/GPU).
+  Stage 2: triwalk_v8 (--no-internal-lll --no-midtree-rr --no-mitm3, 40s/p, 4 CPUs,
+           multi-parent pool, 2 checkpointed sub-batches).
+  Strict per-puzzle monotone min(init_140094, bm4_lean, tw8).
+"""
+
+import csv
+import json
+import os
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+csv.field_size_limit(16 * 1024 * 1024)
+
+BMITM_SEC = 50
+BMITM_BLOOM_MB = 8192
+BMITM_K7_MODE = "fast"
+BM_SUB_BATCHES = 2
+
+TW_SEC = 40
+TW_THREADS = 4
+TW_SUB_BATCHES = 2
+
+SHARD_GPU_SEEDS = {
+    0: {0: 75101, 1: 75151},
+    1: {0: 75201, 1: 75251},
+}
+SHARD_TW_BASE_SEEDS = {0: 85100, 1: 85200}
+
+
+def load_csv_map(csv_path: Path) -> dict:
+    out = {}
+    if not csv_path.is_file():
+        return out
+    with csv_path.open("r", encoding="utf-8", newline="") as f:
+        reader = csv.reader(f)
+        header = next(reader, None)
+        if not header:
+            return out
+        for row in reader:
+            if len(row) >= 2 and row[0].strip():
+                out[row[0].strip()] = row[1].strip()
+    return out
+
+
+def write_csv_atomic(path: Path, ordered_ids: list, prog_map: dict) -> int:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    written = 0
+    with tmp.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.writer(f, lineterminator="\n")
+        writer.writerow(["id", "program"])
+        for pid in ordered_ids:
+            if pid in prog_map:
+                writer.writerow([pid, prog_map[pid]])
+                written += 1
+    tmp.replace(path)
+    return written
+
+
+def program_len(prog_json_str: str) -> int:
+    try:
+        arr = json.loads(prog_json_str)
+        if isinstance(arr, list):
+            return len(arr)
+    except Exception:
+        pass
+    return 10**9
+
+
+def stage_ops_summary(ordered_ids: list, stage_map: dict, init_map: dict) -> dict:
+    present = 0
+    init_sum = 0
+    stage_sum = 0
+    strict_wins = 0
+    ties = 0
+    worse = 0
+    best_vs_init_sum = 0
+    for pid in ordered_ids:
+        il = program_len(init_map[pid])
+        init_sum += il
+        if pid in stage_map:
+            present += 1
+            sl = program_len(stage_map[pid])
+            stage_sum += sl
+            best_vs_init_sum += min(il, sl)
+            if sl < il:
+                strict_wins += 1
+            elif sl == il:
+                ties += 1
+            else:
+                worse += 1
+        else:
+            best_vs_init_sum += il
+    return {
+        "present": present,
+        "expected": len(ordered_ids),
+        "init_total_ops": init_sum,
+        "stage_raw_total_ops": stage_sum if present == len(ordered_ids) else None,
+        "monotone_vs_init_ops": best_vs_init_sum,
+        "monotone_delta_vs_init": best_vs_init_sum - init_sum,
+        "strict_wins_vs_init": strict_wins,
+        "ties_vs_init": ties,
+        "worse_vs_init": worse,
+    }
+
+
+def split_chunks(items: list, n_chunks: int) -> list:
+    n = len(items)
+    if n_chunks <= 1 or n <= 1:
+        return [list(items)]
+    base, rem = divmod(n, n_chunks)
+    out = []
+    pos = 0
+    for i in range(n_chunks):
+        take = base + (1 if i < rem else 0)
+        if take > 0:
+            out.append(list(items[pos : pos + take]))
+            pos += take
+    return out
+
+
+def run_capture(cmd, cwd=None, timeout=180, env=None):
+    t0 = time.perf_counter()
+    proc = subprocess.run(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    return {
+        "cmd": cmd,
+        "rc": proc.returncode,
+        "elapsed_sec": round(time.perf_counter() - t0, 3),
+        "stdout": proc.stdout,
+        "stderr": proc.stderr,
+    }
+
+
+def run_logged_proc(cmd, log_path: Path, cwd: Path, timeout_sec: int, env=None) -> dict:
+    t0 = time.perf_counter()
+    timed_out = False
+    with log_path.open("w", encoding="utf-8") as logf:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd),
+            env=env,
+            stdout=logf,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            rc = proc.wait(timeout=max(120, int(timeout_sec)))
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                rc = proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                rc = proc.wait()
+            if rc is None:
+                rc = -15
+    elapsed = round(time.perf_counter() - t0, 2)
+    tail = log_path.read_text(encoding="utf-8", errors="replace")[-3500:] if log_path.is_file() else ""
+    return {
+        "cmd": cmd,
+        "rc": rc,
+        "timed_out": timed_out,
+        "elapsed_sec": elapsed,
+        "log_file": log_path.name,
+        "log_tail": tail,
+    }
+
+
+def query_nvidia_smi_rows():
+    proc = subprocess.run(
+        [
+            "nvidia-smi",
+            "--query-gpu=index,name,memory.used,memory.total,utilization.gpu,utilization.memory,temperature.gpu,power.draw",
+            "--format=csv,noheader,nounits",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    rows = []
+    if proc.returncode == 0:
+        for ln in proc.stdout.splitlines():
+            parts = [p.strip() for p in ln.split(",")]
+            if len(parts) >= 7:
+                try:
+                    rec = {
+                        "index": int(parts[0]),
+                        "name": parts[1],
+                        "mem_used_mib": float(parts[2]),
+                        "mem_total_mib": float(parts[3]),
+                        "util_gpu_pct": float(parts[4]),
+                        "util_mem_pct": float(parts[5]),
+                        "temp_c": float(parts[6]),
+                    }
+                    if len(parts) >= 8:
+                        try:
+                            rec["power_w"] = float(parts[7])
+                        except ValueError:
+                            rec["power_w"] = None
+                    rows.append(rec)
+                except ValueError:
+                    pass
+    return rows
+
+
+def count_compiler_warnings(stderr_text: str) -> int:
+    return sum(1 for ln in stderr_text.splitlines() if "warning:" in ln.lower())
+
+
+def build_binaries_parallel(work_dir: Path, build_dir: Path, puzzles_csv: Path, output_dir: Path, build_tests: bool) -> dict:
+    if build_dir.exists():
+        shutil.rmtree(build_dir)
+    build_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(work_dir / "cuda", build_dir / "cuda")
+    shutil.copytree(work_dir / "cpp", build_dir / "cpp")
+
+    data_dir = build_dir / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    os.symlink(str(puzzles_csv), str(data_dir / "puzzles.csv"))
+
+    results = {}
+
+    def build_bm_v4():
+        bm_dir = build_dir / "cuda" / "bilinear_mitm_v4"
+        targets = ["bilinear_mitm_v4", "test_bilinear_mitm_v4"] if build_tests else ["bilinear_mitm_v4"]
+        attempts = []
+        r1 = run_capture(["make", "-C", str(bm_dir), "CUDA_ARCH=sm_75", "-j2"] + targets, cwd=build_dir, timeout=600)
+        attempts.append({
+            "attempt": "make_cpp20_sm75",
+            "rc": r1["rc"],
+            "elapsed_sec": r1["elapsed_sec"],
+            "warning_count": count_compiler_warnings(r1["stderr"]),
+            "stderr_tail": r1["stderr"][-4000:],
+        })
+        (output_dir / "build_bm_v4.log").write_text(r1["stdout"] + "\n--- STDERR ---\n" + r1["stderr"], encoding="utf-8")
+        want_ok = (bm_dir / "bilinear_mitm_v4").is_file() and (not build_tests or (bm_dir / "test_bilinear_mitm_v4").is_file())
+        if r1["rc"] != 0 or not want_ok:
+            run_capture(["make", "-C", str(bm_dir), "clean"], cwd=build_dir, timeout=60)
+            r2 = run_capture(
+                ["make", "-C", str(bm_dir), "CUDA_ARCH=sm_75", "NVCC_FLAGS=-O3 -std=c++17 -arch=sm_75 -Xcompiler -Wall,-Wextra", "-j2"] + targets,
+                cwd=build_dir, timeout=600,
+            )
+            attempts.append({
+                "attempt": "make_nvcc_cpp17_sm75",
+                "rc": r2["rc"],
+                "elapsed_sec": r2["elapsed_sec"],
+                "warning_count": count_compiler_warnings(r2["stderr"]),
+                "stderr_tail": r2["stderr"][-4000:],
+            })
+            (output_dir / "build_bm_v4_cpp17.log").write_text(r2["stdout"] + "\n--- STDERR ---\n" + r2["stderr"], encoding="utf-8")
+        bm_bin = bm_dir / "bilinear_mitm_v4"
+        t_bin = bm_dir / "test_bilinear_mitm_v4"
+        results["bilinear_mitm_v4"] = {
+            "ok": bm_bin.is_file() and (not build_tests or t_bin.is_file()),
+            "binary": str(bm_bin) if bm_bin.is_file() else None,
+            "test_binary": str(t_bin) if t_bin.is_file() else None,
+            "warning_count": attempts[-1]["warning_count"],
+            "attempts": attempts,
+        }
+
+    def build_tw8():
+        tw_bin = build_dir / "triwalk_v8"
+        attempts = []
+        tw_cmd1 = [
+            "g++", "-O3", "-std=c++20", "-march=native", "-fopenmp", "-pthread",
+            "-Wall", "-Wextra", "-Wpedantic",
+            f"-I{build_dir / 'cpp' / 'include'}",
+            f"-I{build_dir / 'cpp' / 'scheduler'}",
+            str(build_dir / "cpp" / "triwalk_v8" / "triwalk_cli.cpp"),
+            "-o", str(tw_bin),
+        ]
+        r1 = run_capture(tw_cmd1, cwd=build_dir, timeout=600)
+        attempts.append({
+            "attempt": "g++_native_openmp",
+            "rc": r1["rc"],
+            "elapsed_sec": r1["elapsed_sec"],
+            "warning_count": count_compiler_warnings(r1["stderr"]),
+            "stderr_tail": r1["stderr"][-2500:],
+        })
+        if r1["rc"] != 0 or not tw_bin.is_file():
+            tw_cmd2 = [
+                "g++", "-O3", "-std=c++20", "-fopenmp", "-pthread",
+                "-Wall", "-Wextra", "-Wpedantic",
+                f"-I{build_dir / 'cpp' / 'include'}",
+                f"-I{build_dir / 'cpp' / 'scheduler'}",
+                str(build_dir / "cpp" / "triwalk_v8" / "triwalk_cli.cpp"),
+                "-o", str(tw_bin),
+            ]
+            r2 = run_capture(tw_cmd2, cwd=build_dir, timeout=600)
+            attempts.append({
+                "attempt": "g++_generic_openmp",
+                "rc": r2["rc"],
+                "elapsed_sec": r2["elapsed_sec"],
+                "warning_count": count_compiler_warnings(r2["stderr"]),
+                "stderr_tail": r2["stderr"][-2500:],
+            })
+        results["triwalk_v8"] = {
+            "ok": tw_bin.is_file(),
+            "binary": str(tw_bin) if tw_bin.is_file() else None,
+            "warning_count": attempts[-1]["warning_count"],
+            "attempts": attempts,
+        }
+
+    th_bm = threading.Thread(target=build_bm_v4)
+    th_tw = threading.Thread(target=build_tw8)
+    th_bm.start()
+    th_tw.start()
+    th_bm.join()
+    th_tw.join()
+
+    results["all_ok"] = bool(results.get("bilinear_mitm_v4", {}).get("ok") and results.get("triwalk_v8", {}).get("ok"))
+    return results
+
+
+def summarize_telemetry(samples_ts: list, n_gpus: int) -> dict:
+    per_gpu = {i: {"mem_used": [], "util_gpu": [], "util_mem": [], "temp": [], "power": []} for i in range(n_gpus)}
+    by_phase = {}
+    for entry in samples_ts:
+        ph = entry.get("phase", "unknown")
+        by_phase.setdefault(ph, {i: {"util_gpu": [], "mem_used": []} for i in range(n_gpus)})
+        for r in entry.get("gpus", []):
+            idx = r["index"]
+            if idx in per_gpu:
+                per_gpu[idx]["mem_used"].append(r["mem_used_mib"])
+                per_gpu[idx]["util_gpu"].append(r["util_gpu_pct"])
+                per_gpu[idx]["util_mem"].append(r["util_mem_pct"])
+                per_gpu[idx]["temp"].append(r["temp_c"])
+                if r.get("power_w") is not None:
+                    per_gpu[idx]["power"].append(r["power_w"])
+                by_phase[ph][idx]["util_gpu"].append(r["util_gpu_pct"])
+                by_phase[ph][idx]["mem_used"].append(r["mem_used_mib"])
+
+    summary = {}
+    for idx, d in per_gpu.items():
+        if d["mem_used"]:
+            summary[f"gpu_{idx}"] = {
+                "samples": len(d["mem_used"]),
+                "mem_used_peak_mib": round(max(d["mem_used"]), 1),
+                "mem_used_median_mib": round(statistics.median(d["mem_used"]), 1),
+                "util_gpu_mean_pct": round(statistics.mean(d["util_gpu"]), 1),
+                "util_gpu_median_pct": round(statistics.median(d["util_gpu"]), 1),
+                "util_gpu_max_pct": round(max(d["util_gpu"]), 1),
+                "util_mem_mean_pct": round(statistics.mean(d["util_mem"]), 1),
+                "temp_max_c": round(max(d["temp"]), 1),
+                "power_mean_w": round(statistics.mean(d["power"]), 1) if d["power"] else None,
+            }
+
+    phase_summary = {}
+    for ph, gdict in by_phase.items():
+        phase_summary[ph] = {}
+        for idx, d in gdict.items():
+            if d["util_gpu"]:
+                phase_summary[ph][f"gpu_{idx}"] = {
+                    "samples": len(d["util_gpu"]),
+                    "util_gpu_mean_pct": round(statistics.mean(d["util_gpu"]), 1),
+                    "mem_used_peak_mib": round(max(d["mem_used"]), 1),
+                }
+    return {"overall": summary, "by_phase": phase_summary}
+
+
+def merge_bench_summaries(batch_jsons: list) -> dict:
+    """Aggregate summary counters, timing_ms, wins_by_kernel, ops_saved_by_kernel, and v4_attribution across sub-batches."""
+    agg = {
+        "batches": len(batch_jsons),
+        "puzzles": 0,
+        "all_verified": True,
+        "gpu_bank_builds": 0,
+        "d3_bank_builds": 0,
+        "d2_bank_builds": 0,
+        "gpu_target_queries": 0,
+        "d3_bloom_candidates": 0,
+        "d3_false_positives": 0,
+        "verified_hits": 0,
+        "warm_strict_wins": 0,
+        "warm_lateral_moves": 0,
+        "warm_joint_wins": 0,
+        "warm_pass_c2_wins": 0,
+        "e1_wins": 0,
+        "e1_d3_wins": 0,
+        "e2_wins": 0,
+        "e2_d3_wins": 0,
+        "warm_peak_decomps": 0,
+        "warm_remat_rescues": 0,
+        "pk48_init": 0,
+        "pk48_final": 0,
+        "timing_ms": {},
+        "wins_by_kernel": {},
+        "ops_saved_by_kernel": {},
+        "hits_by_kernel": {},
+        "wins_by_rsrc": {},
+        "v4_attribution": {},
+    }
+    scalar_keys = [
+        "puzzles", "gpu_bank_builds", "d3_bank_builds", "d2_bank_builds", "gpu_target_queries",
+        "d3_bloom_candidates", "d3_false_positives", "verified_hits",
+        "warm_strict_wins", "warm_lateral_moves", "warm_joint_wins", "warm_pass_c2_wins",
+        "e1_wins", "e1_d3_wins", "e2_wins", "e2_d3_wins", "warm_peak_decomps", "warm_remat_rescues",
+        "pk48_init", "pk48_final",
+    ]
+    dict_keys = ["timing_ms", "wins_by_kernel", "ops_saved_by_kernel", "hits_by_kernel", "wins_by_rsrc"]
+    for bj in batch_jsons:
+        s = bj.get("summary") or {}
+        if not s.get("all_verified", False):
+            agg["all_verified"] = False
+        for k in scalar_keys:
+            agg[k] += int(s.get(k, 0))
+        for dk in dict_keys:
+            src = s.get(dk) or {}
+            for k, v in src.items():
+                agg[dk][k] = agg[dk].get(k, 0) + v
+        v4a = s.get("v4_attribution") or {}
+        for k, v in v4a.items():
+            if isinstance(v, dict):
+                sub = agg["v4_attribution"].setdefault(k, {})
+                for sk, sv in v.items():
+                    sub[sk] = sub.get(sk, 0) + sv
+            elif isinstance(v, (int, float)):
+                agg["v4_attribution"][k] = agg["v4_attribution"].get(k, 0) + v
+    if agg["gpu_bank_builds"] > 0:
+        agg["mean_build_ms"] = round(agg["timing_ms"].get("build", 0.0) / agg["gpu_bank_builds"], 3)
+    if agg["gpu_target_queries"] > 0:
+        agg["mean_query_ms"] = round(agg["timing_ms"].get("query", 0.0) / agg["gpu_target_queries"], 3)
+    return agg
+
+
+def main() -> int:
+    t0 = time.perf_counter()
+    if len(sys.argv) < 2:
+        print("Usage: bm_v4_lean_worker_runner.py <shard_spec.json>", file=sys.stderr)
+        return 2
+
+    spec = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    shard_idx = int(spec["shard_index"])
+    all_puzzle_ids = list(spec["puzzle_ids"])
+    puzzles_csv = Path(spec["puzzles_csv"])
+    work_dir = Path(spec["work_dir"])
+    output_dir = Path(spec["output_dir"])
+    outer_budget = int(spec.get("time_budget_sec", 5400))
+    deadline = t0 + max(1200, outer_budget - 180)
+
+    shards_meta = json.loads((work_dir / "shards" / "unseen46_60b_shards.json").read_text(encoding="utf-8"))
+    shard_info = shards_meta["shards"][shard_idx]
+    gpu_halves = [list(shard_info["gpu0_ids"]), list(shard_info["gpu1_ids"])]
+    assert set(gpu_halves[0]) | set(gpu_halves[1]) == set(all_puzzle_ids)
+
+    init_csv = work_dir / "warmstart" / "init_140094.csv"
+    if not init_csv.is_file():
+        raise FileNotFoundError(f"Missing warm-start CSV: {init_csv}")
+    init_map = load_csv_map(init_csv)
+
+    pool_dir = work_dir / "pools"
+    extra_pool_csvs = sorted(p for p in pool_dir.glob("*.csv") if p.is_file() and p.stat().st_size > 20) if pool_dir.is_dir() else []
+
+    # 1. Hardware inspection
+    smi_full = run_capture(["nvidia-smi"], timeout=30)
+    gpu_rows_init = query_nvidia_smi_rows()
+    n_gpus = len(gpu_rows_init)
+    nvcc_bin = shutil.which("nvcc") or "/usr/local/cuda/bin/nvcc"
+    nvcc_ver = run_capture([nvcc_bin, "--version"], timeout=30) if Path(nvcc_bin).exists() else {"stdout": "missing"}
+    gxx_ver = run_capture(["g++", "--version"], timeout=30)
+
+    print("=== nvidia-smi ===", flush=True)
+    print(smi_full["stdout"], flush=True)
+    print(
+        f"[runner] TASK-75 bm_v4_lean_unseen46_60b shard={shard_idx}: n={len(all_puzzle_ids)} "
+        f"(gpu0={len(gpu_halves[0])}, gpu1={len(gpu_halves[1])}) n_gpus={n_gpus} extra_pools={len(extra_pool_csvs)}",
+        flush=True,
+    )
+    print(f"[runner] nvcc: {nvcc_ver['stdout'].strip()}", flush=True)
+    print(f"[runner] g++: {gxx_ver['stdout'].splitlines()[0] if gxx_ver['stdout'] else ''}", flush=True)
+    if n_gpus < 1:
+        raise RuntimeError("No CUDA GPUs detected!")
+
+    # 2. Step 0: Remote parallel build of bilinear_mitm_v4 + triwalk_v8
+    build_dir = Path("/tmp/build_bm_v4_lean")
+    run_unit_tests = (shard_idx == 0)
+    print(f"[runner] Compiling bilinear_mitm_v4 (sm_75, build_tests={run_unit_tests}) and triwalk_v8 in parallel...", flush=True)
+    build_info = build_binaries_parallel(work_dir, build_dir, puzzles_csv, output_dir, build_tests=run_unit_tests)
+    if not build_info["all_ok"]:
+        err_stats = {
+            "status": "build_failed",
+            "shard_index": shard_idx,
+            "n_gpus": n_gpus,
+            "gpus_init": gpu_rows_init,
+            "build_info": build_info,
+            "elapsed_sec": round(time.perf_counter() - t0, 2),
+        }
+        (output_dir / f"shard_{shard_idx}_stats.json").write_text(json.dumps(err_stats, indent=2) + "\n", encoding="utf-8")
+        print("[runner] BUILD FAILED!", json.dumps(build_info, indent=2), file=sys.stderr, flush=True)
+        return 1
+
+    bm_warns = build_info["bilinear_mitm_v4"]["warning_count"]
+    tw_warns = build_info["triwalk_v8"]["warning_count"]
+    print(
+        f"[runner] Builds OK: bm_v4={build_info['bilinear_mitm_v4']['attempts'][-1]['elapsed_sec']}s (warnings={bm_warns}), "
+        f"tw8={build_info['triwalk_v8']['attempts'][-1]['elapsed_sec']}s (warnings={tw_warns})",
+        flush=True,
+    )
+
+    # 2b. Step 0b (Shard 0): Execute GPU unit test suite ./test_bilinear_mitm_v4
+    unit_test_info = {"skipped": not run_unit_tests}
+    if run_unit_tests:
+        t_bin = build_info["bilinear_mitm_v4"]["test_binary"]
+        t_env = os.environ.copy()
+        t_env["CUDA_VISIBLE_DEVICES"] = "0"
+        ut_log = output_dir / "unit_test_bm_v4.log"
+        print("[runner] Running ./test_bilinear_mitm_v4 on GPU 0...", flush=True)
+        ut_res = run_logged_proc([t_bin], ut_log, build_dir, timeout_sec=300, env=t_env)
+        ut_text = ut_log.read_text(encoding="utf-8", errors="replace") if ut_log.is_file() else ""
+        unit_test_info = {
+            "skipped": False,
+            "rc": ut_res["rc"],
+            "elapsed_sec": ut_res["elapsed_sec"],
+            "log_file": ut_log.name,
+            "tail": ut_text[-2000:],
+        }
+        print(f"[runner] Unit test DONE rc={ut_res['rc']} elapsed={ut_res['elapsed_sec']}s", flush=True)
+        for ln in ut_text.splitlines()[-8:]:
+            print("  [ut] " + ln, flush=True)
+        if ut_res["rc"] != 0:
+            err_stats = {
+                "status": "unit_test_failed",
+                "shard_index": shard_idx,
+                "build_info": build_info,
+                "unit_test": unit_test_info,
+                "elapsed_sec": round(time.perf_counter() - t0, 2),
+            }
+            (output_dir / f"shard_{shard_idx}_stats.json").write_text(json.dumps(err_stats, indent=2) + "\n", encoding="utf-8")
+            return 1
+
+    # 3. Background nvidia-smi telemetry sampler every 20s
+    stop_tel = threading.Event()
+    current_phase = {"name": "stage1_bm4_lean_parallel_2xt4"}
+    tel_samples_ts = []
+
+    def telemetry_loop():
+        while True:
+            try:
+                rows = query_nvidia_smi_rows()
+                tel_samples_ts.append({
+                    "t_sec": round(time.perf_counter() - t0, 1),
+                    "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "phase": current_phase["name"],
+                    "gpus": rows,
+                })
+            except Exception:
+                pass
+            if stop_tel.wait(20.0):
+                break
+
+    tel_thread = threading.Thread(target=telemetry_loop, daemon=True)
+    tel_thread.start()
+
+    run_tmp = Path("/tmp/run_tmp_bm_v4_lean")
+    if run_tmp.exists():
+        shutil.rmtree(run_tmp)
+    run_tmp.mkdir(parents=True, exist_ok=True)
+
+    # 4. Stage 1: bilinear_mitm_v4 (--warm-only --lean, 58s/p, 8192 MiB Bloom) on 2x T4 parallel
+    gpu_worker_reports = {}
+    bm_bin = build_info["bilinear_mitm_v4"]["binary"]
+
+    def run_gpu_worker(g_idx: int):
+        ids_g = gpu_halves[g_idx]
+        cuda_dev = str(g_idx if n_gpus >= 2 else 0)
+        w_env = os.environ.copy()
+        w_env["CUDA_VISIBLE_DEVICES"] = cuda_dev
+
+        batches = split_chunks(ids_g, BM_SUB_BATCHES)
+        base_seed = SHARD_GPU_SEEDS.get(shard_idx, {0: 74001, 1: 74051})[g_idx]
+        gpu_bm_map = {}
+        batch_reports = []
+        bench_puzzles = []
+        bench_jsons = []
+
+        for b_idx, b_ids in enumerate(batches):
+            b_seed = base_seed + b_idx * 17
+            ids_file = run_tmp / f"gpu{g_idx}_b{b_idx}_ids.txt"
+            ids_file.write_text("\n".join(b_ids) + "\n", encoding="utf-8")
+
+            b_csv = output_dir / f"gpu{g_idx}_b{b_idx}_bm4_lean.csv"
+            b_bench = output_dir / f"gpu{g_idx}_b{b_idx}_bm4_lean_bench.json"
+            b_dir = run_tmp / f"gpu{g_idx}_b{b_idx}_bm4_lean_jsons"
+            b_log = output_dir / f"gpu{g_idx}_b{b_idx}_bm4_lean.log"
+
+            cmd = [
+                bm_bin,
+                "--puzzles", str(puzzles_csv),
+                "--warm-start", str(init_csv),
+                "--ids", str(ids_file),
+                "--out-dir", str(b_dir),
+                "--out-csv", str(b_csv),
+                "--bench-json", str(b_bench),
+                "--warm-only",
+                "--lean",
+                "--cold-restarts", "0",
+                "--seconds-per-puzzle", str(BMITM_SEC),
+                "--bloom-mb", str(BMITM_BLOOM_MB),
+                "--gpus", "1",
+                "--gpu", "0",
+                "--k7-mode", BMITM_K7_MODE,
+                "--seed", str(b_seed),
+            ]
+            print(
+                f"[gpu{g_idx} batch {b_idx+1}/{len(batches)}] Starting BM v4-Lean: n={len(b_ids)} "
+                f"{BMITM_SEC}s/p bloom={BMITM_BLOOM_MB}MiB k7={BMITM_K7_MODE} CUDA_VISIBLE_DEVICES={cuda_dev} seed={b_seed}",
+                flush=True,
+            )
+            rem = max(300, int(deadline - time.perf_counter() - 900))
+            res = run_logged_proc(cmd, b_log, build_dir, timeout_sec=rem, env=w_env)
+
+            b_map = load_csv_map(b_csv)
+            for pid in b_ids:
+                if pid not in b_map:
+                    jp = b_dir / f"{pid}.json"
+                    if jp.is_file():
+                        try:
+                            obj = json.loads(jp.read_text(encoding="utf-8"))
+                            if isinstance(obj.get("program"), list):
+                                b_map[pid] = json.dumps(obj["program"], separators=(",", ":"))
+                        except Exception:
+                            pass
+                if pid not in b_map or program_len(b_map[pid]) > program_len(init_map[pid]):
+                    b_map[pid] = init_map[pid]
+            write_csv_atomic(b_csv, b_ids, b_map)
+            gpu_bm_map.update(b_map)
+            write_csv_atomic(output_dir / f"gpu{g_idx}_bm4_lean.csv", [p for p in ids_g if p in gpu_bm_map], gpu_bm_map)
+
+            if b_bench.is_file():
+                try:
+                    bj = json.loads(b_bench.read_text(encoding="utf-8"))
+                    bench_jsons.append(bj)
+                    bench_puzzles.extend(bj.get("puzzles", []))
+                except Exception:
+                    pass
+
+            b_sum = stage_ops_summary(b_ids, b_map, init_map)
+            print(
+                f"[gpu{g_idx} batch {b_idx+1}/{len(batches)}] DONE rc={res['rc']} elapsed={res['elapsed_sec']}s "
+                f"wins={b_sum['strict_wins_vs_init']}/{len(b_ids)} delta={b_sum['monotone_delta_vs_init']}",
+                flush=True,
+            )
+            batch_reports.append({"batch": b_idx, "count": len(b_ids), "seed": b_seed, "proc": res, "ops": b_sum})
+
+        gpu_sum = stage_ops_summary(ids_g, gpu_bm_map, init_map)
+        gpu_worker_reports[g_idx] = {
+            "gpu_index": g_idx,
+            "cuda_visible_devices": cuda_dev,
+            "puzzle_count": len(ids_g),
+            "batches": batch_reports,
+            "ops": gpu_sum,
+            "rc": 0 if all(br["proc"]["rc"] == 0 for br in batch_reports) else 1,
+            "bench_puzzles": bench_puzzles,
+            "bench_jsons": bench_jsons,
+        }
+
+    t_gpu0 = time.perf_counter()
+    if n_gpus >= 2:
+        th0 = threading.Thread(target=run_gpu_worker, args=(0,))
+        th1 = threading.Thread(target=run_gpu_worker, args=(1,))
+        th0.start()
+        th1.start()
+        th0.join()
+        th1.join()
+    else:
+        run_gpu_worker(0)
+        run_gpu_worker(1)
+    gpu_wall_sec = round(time.perf_counter() - t_gpu0, 2)
+
+    # Combine GPU 0 + GPU 1 Stage 1 outputs
+    bm4_map = {}
+    all_bm_bench_puzzles = []
+    all_bm_bench_jsons = []
+    for g_idx in (0, 1):
+        bm4_map.update(load_csv_map(output_dir / f"gpu{g_idx}_bm4_lean.csv"))
+        all_bm_bench_puzzles.extend(gpu_worker_reports[g_idx].pop("bench_puzzles", []))
+        all_bm_bench_jsons.extend(gpu_worker_reports[g_idx].pop("bench_jsons", []))
+
+    for pid in all_puzzle_ids:
+        if pid not in bm4_map or program_len(bm4_map[pid]) > program_len(init_map[pid]):
+            bm4_map[pid] = init_map[pid]
+
+    bm4_csv = output_dir / f"shard_{shard_idx}_bm4_lean.csv"
+    write_csv_atomic(bm4_csv, all_puzzle_ids, bm4_map)
+
+    merged_bench_summary = merge_bench_summaries(all_bm_bench_jsons)
+    by_pid_bench = {p["id"]: p for p in all_bm_bench_puzzles if isinstance(p, dict) and "id" in p}
+    ordered_bench = [by_pid_bench[pid] for pid in all_puzzle_ids if pid in by_pid_bench]
+    sample_cfg = all_bm_bench_jsons[0].get("config") if all_bm_bench_jsons else {}
+    sample_gpu = all_bm_bench_jsons[0].get("gpu") if all_bm_bench_jsons else {}
+    (output_dir / f"shard_{shard_idx}_bm4_lean_bench.json").write_text(
+        json.dumps(
+            {
+                "engine": "bilinear_mitm_v4_lean",
+                "shard_index": shard_idx,
+                "seconds_per_puzzle": BMITM_SEC,
+                "bloom_mb": BMITM_BLOOM_MB,
+                "k7_mode": BMITM_K7_MODE,
+                "gpu_wall_sec": gpu_wall_sec,
+                "gpu": sample_gpu,
+                "config": sample_cfg,
+                "summary": merged_bench_summary,
+                "puzzles": ordered_bench,
+            },
+            indent=2,
+        ) + "\n",
+        encoding="utf-8",
+    )
+
+    bm4_sum = stage_ops_summary(all_puzzle_ids, bm4_map, init_map)
+    v4a = merged_bench_summary.get("v4_attribution") or {}
+    print(
+        f"[runner] Stage 1 BM v4-Lean DONE ({gpu_wall_sec}s wall): "
+        f"init={bm4_sum['init_total_ops']} -> bm4_lean={bm4_sum['stage_raw_total_ops']} "
+        f"(delta={bm4_sum['monotone_delta_vs_init']}, wins={bm4_sum['strict_wins_vs_init']}/{len(all_puzzle_ids)}, "
+        f"pk48={merged_bench_summary.get('pk48_init')}->{merged_bench_summary.get('pk48_final')}, "
+        f"soft_wins={v4a.get('soft_reg_cap_wins')}/{v4a.get('soft_reg_cap_attempts')}, "
+        f"soft_decomps={v4a.get('soft_reg_cap_decomps')}, wd3_builds={v4a.get('windowed_d3_builds')})",
+        flush=True,
+    )
+
+    # 5. Stage 2: triwalk_v8 (--no-internal-lll --no-midtree-rr --no-mitm3) on 4 CPUs
+    current_phase["name"] = "stage2_triwalk_v8_4cpu"
+    tw_bin = build_info["triwalk_v8"]["binary"]
+
+    # Seed from strict monotone min(init, bm4_lean), preferring bm4_lean on equal ops (preserves Soft-Reg-Cap decompressions!)
+    s2_init_map = {}
+    for pid in all_puzzle_ids:
+        if pid in bm4_map and program_len(bm4_map[pid]) <= program_len(init_map[pid]):
+            s2_init_map[pid] = bm4_map[pid]
+        else:
+            s2_init_map[pid] = init_map[pid]
+    s2_init_csv = run_tmp / "stage2_init.csv"
+    write_csv_atomic(s2_init_csv, all_puzzle_ids, s2_init_map)
+
+    pool_paths = [str(init_csv), str(bm4_csv)] + [str(p) for p in extra_pool_csvs]
+    pool_csvs_str = ",".join(pool_paths)
+    print(f"[runner] Stage 2 Triwalk v8 pool ({len(pool_paths)} CSVs): {[Path(p).name for p in pool_paths]}", flush=True)
+
+    tw_chunks = split_chunks(all_puzzle_ids, TW_SUB_BATCHES)
+    tw_map = {}
+    tw_batch_reports = []
+    tw_base_seed = SHARD_TW_BASE_SEEDS.get(shard_idx, 84000)
+
+    t_tw0 = time.perf_counter()
+    for c_idx, c_ids in enumerate(tw_chunks):
+        c_seed = tw_base_seed + c_idx * 31
+        c_ids_file = run_tmp / f"tw8_c{c_idx}_ids.txt"
+        c_ids_file.write_text("\n".join(c_ids) + "\n", encoding="utf-8")
+        c_csv = output_dir / f"shard_{shard_idx}_tw8_c{c_idx}.csv"
+        c_dir = run_tmp / f"tw8_c{c_idx}_jsons"
+        c_log = output_dir / f"shard_{shard_idx}_tw8_c{c_idx}.log"
+
+        cmd = [
+            tw_bin,
+            "--puzzles", str(puzzles_csv),
+            "--init", str(s2_init_csv),
+            "--pool-csvs", pool_csvs_str,
+            "--ids", str(c_ids_file),
+            "--seconds-per-puzzle", str(TW_SEC),
+            "--threads", str(TW_THREADS),
+            "--seed", str(c_seed),
+            "--out-dir", str(c_dir),
+            "--out-csv", str(c_csv),
+            "--no-internal-lll",
+            "--no-midtree-rr",
+            "--no-mitm3",
+        ]
+        rem = max(240, int(deadline - time.perf_counter()))
+        print(
+            f"[tw8 chunk {c_idx+1}/{len(tw_chunks)}] Starting: n={len(c_ids)} {TW_SEC}s/p "
+            f"threads={TW_THREADS} seed={c_seed} rem={rem}s",
+            flush=True,
+        )
+        res = run_logged_proc(cmd, c_log, build_dir, timeout_sec=rem)
+        c_map = load_csv_map(c_csv)
+        for pid in c_ids:
+            if pid not in c_map:
+                jp = c_dir / f"{pid}.json"
+                if jp.is_file():
+                    try:
+                        obj = json.loads(jp.read_text(encoding="utf-8"))
+                        if isinstance(obj.get("program"), list):
+                            c_map[pid] = json.dumps(obj["program"], separators=(",", ":"))
+                    except Exception:
+                        pass
+            if pid not in c_map or program_len(c_map[pid]) > program_len(s2_init_map[pid]):
+                c_map[pid] = s2_init_map[pid]
+        write_csv_atomic(c_csv, c_ids, c_map)
+        tw_map.update(c_map)
+        write_csv_atomic(output_dir / f"shard_{shard_idx}_tw8.csv", [p for p in all_puzzle_ids if p in tw_map], tw_map)
+
+        c_sum = stage_ops_summary(c_ids, c_map, init_map)
+        c_vs_bm = stage_ops_summary(c_ids, c_map, bm4_map)
+        print(
+            f"[tw8 chunk {c_idx+1}/{len(tw_chunks)}] DONE rc={res['rc']} elapsed={res['elapsed_sec']}s "
+            f"delta_vs_init={c_sum['monotone_delta_vs_init']} delta_vs_bm4={c_vs_bm['monotone_delta_vs_init']} "
+            f"tw8_wins_vs_bm4={c_vs_bm['strict_wins_vs_init']}",
+            flush=True,
+        )
+        tw_batch_reports.append({
+            "chunk": c_idx,
+            "count": len(c_ids),
+            "seed": c_seed,
+            "proc": res,
+            "ops_vs_init": c_sum,
+            "ops_vs_bm4_lean": c_vs_bm,
+        })
+
+    tw_wall_sec = round(time.perf_counter() - t_tw0, 2)
+    tw_csv = output_dir / f"shard_{shard_idx}_tw8.csv"
+    write_csv_atomic(tw_csv, all_puzzle_ids, tw_map)
+    tw_sum = stage_ops_summary(all_puzzle_ids, tw_map, init_map)
+    tw_vs_bm_sum = stage_ops_summary(all_puzzle_ids, tw_map, bm4_map)
+
+    stop_tel.set()
+    tel_thread.join(timeout=5.0)
+    tel_summary = summarize_telemetry(tel_samples_ts, n_gpus)
+    (output_dir / f"shard_{shard_idx}_gpu_telemetry.json").write_text(
+        json.dumps({"n_gpus": n_gpus, "interval_sec": 20, "summary": tel_summary, "samples": tel_samples_ts}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    # 6. Strict per-puzzle monotone min(init_140094, bm4_lean, tw8)
+    best_map = {}
+    per_puzzle = []
+    init_total = bm4_total = tw8_total = best_total = 0
+    best_wins = 0
+    src_counts = {"init_140094": 0, "bm4_lean": 0, "bm4_lean_tw8": 0}
+
+    for pid in all_puzzle_ids:
+        il = program_len(init_map[pid])
+        bl = program_len(bm4_map[pid]) if pid in bm4_map else il
+        tl = program_len(tw_map[pid]) if pid in tw_map else bl
+        init_total += il
+        bm4_total += bl
+        tw8_total += tl
+
+        cands = [
+            (tl, 0, "bm4_lean_tw8", tw_map.get(pid, init_map[pid])),
+            (bl, 1, "bm4_lean", bm4_map.get(pid, init_map[pid])),
+            (il, 2, "init_140094", init_map[pid]),
+        ]
+        cands.sort(key=lambda x: (x[0], x[1]))
+        win_len, _, win_src, win_prog = cands[0]
+        best_map[pid] = win_prog
+        best_total += win_len
+        if win_len < il:
+            best_wins += 1
+            src_counts[win_src] += 1
+        else:
+            src_counts["init_140094"] += 1
+
+        per_puzzle.append({
+            "id": pid,
+            "init": il,
+            "bm4_lean": bl,
+            "tw8": tl,
+            "best": win_len,
+            "delta_bm4_lean": bl - il,
+            "delta_tw8_extra": tl - bl,
+            "delta_total": win_len - il,
+            "best_src": win_src if win_len < il else "tie",
+        })
+
+    best_csv = output_dir / f"shard_{shard_idx}_best.csv"
+    write_csv_atomic(best_csv, all_puzzle_ids, best_map)
+
+    all_rcs = [
+        gpu_worker_reports[0]["rc"],
+        gpu_worker_reports[1]["rc"],
+        0 if all(r["proc"]["rc"] == 0 for r in tw_batch_reports) else 1,
+    ]
+    any_fail = any(rc != 0 for rc in all_rcs)
+    total_sec = round(time.perf_counter() - t0, 2)
+
+    stats = {
+        "status": "completed" if not any_fail else "partial_or_error",
+        "shard_index": shard_idx,
+        "puzzle_count": len(all_puzzle_ids),
+        "n_gpus": n_gpus,
+        "gpus_init": gpu_rows_init,
+        "nvcc_version": nvcc_ver["stdout"].strip(),
+        "gxx_version": gxx_ver["stdout"].splitlines()[0] if gxx_ver["stdout"] else "",
+        "build_info": build_info,
+        "unit_test": unit_test_info,
+        "gpu_wall_sec": gpu_wall_sec,
+        "tw8_wall_sec": tw_wall_sec,
+        "total_elapsed_sec": total_sec,
+        "config": {
+            "bm4_lean_sec": BMITM_SEC,
+            "bm4_lean_bloom_mb": BMITM_BLOOM_MB,
+            "bm4_lean_k7_mode": BMITM_K7_MODE,
+            "bm4_lean_flags": ["--warm-only", "--lean", "--cold-restarts", "0"],
+            "tw8_sec": TW_SEC,
+            "tw8_threads": TW_THREADS,
+            "tw8_flags": ["--no-internal-lll", "--no-midtree-rr", "--no-mitm3"],
+            "pool_names": [Path(p).name for p in pool_paths],
+        },
+        "gpu_workers": gpu_worker_reports,
+        "tw8_batches": tw_batch_reports,
+        "bm4_lean_bench_summary": merged_bench_summary,
+        "stage_ops": {
+            "init_total_ops": init_total,
+            "bm4_lean": bm4_sum,
+            "tw8_vs_init": tw_sum,
+            "tw8_vs_bm4_lean": tw_vs_bm_sum,
+            "combined_monotone": {
+                "init_total_ops": init_total,
+                "best_total_ops": best_total,
+                "delta_ops": best_total - init_total,
+                "improved_puzzles": best_wins,
+                "win_src_counts": src_counts,
+            },
+        },
+        "per_puzzle": per_puzzle,
+        "gpu_telemetry_summary": tel_summary,
+        "all_rcs": all_rcs,
+    }
+    (output_dir / f"shard_{shard_idx}_stats.json").write_text(json.dumps(stats, indent=2) + "\n", encoding="utf-8")
+
+    print(
+        f"[runner] SHARD {shard_idx} ALL DONE n={len(all_puzzle_ids)} "
+        f"init={init_total} bm4_lean={bm4_total} (d={bm4_total-init_total}) "
+        f"tw8={tw8_total} (d={tw8_total-init_total}, extra={tw8_total-bm4_total}) "
+        f"best={best_total} (d={best_total-init_total}, wins={best_wins}) "
+        f"gpu_wall={gpu_wall_sec}s tw8_wall={tw_wall_sec}s total={total_sec}s rcs={all_rcs}",
+        flush=True,
+    )
+    return 0 if not any_fail else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+
+def verify_or_create_snapshot() -> tuple[dict[str, str], dict[str, int]]:
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    src_csv = INIT_SNAP_CSV if INIT_SNAP_CSV.is_file() else WARMSTART_SRC
+    if not src_csv.is_file():
+        raise FileNotFoundError(f"Missing warm-start CSV: {src_csv}")
+
+    rows: list[tuple[str, str]] = []
+    progs: dict[str, str] = {}
+    lens: dict[str, int] = {}
+    with src_csv.open("r", encoding="utf-8", newline="") as f:
+        r = csv.reader(f)
+        hdr = next(r, None)
+        if hdr != ["id", "program"]:
+            raise ValueError(f"Unexpected header in {src_csv}: {hdr}")
+        for row in r:
+            if len(row) >= 2 and row[0].strip():
+                pid = row[0].strip()
+                prog = row[1].strip()
+                rows.append((pid, prog))
+                progs[pid] = prog
+                lens[pid] = len(json.loads(prog))
+
+    if len(rows) != 1000:
+        raise ValueError(f"Expected 1000 rows in {src_csv}, got {len(rows)}")
+    if not INIT_SNAP_CSV.is_file():
+        with INIT_SNAP_CSV.open("w", encoding="utf-8", newline="") as f:
+            w = csv.writer(f, lineterminator="\n")
+            w.writerow(["id", "program"])
+            w.writerows(rows)
+    print(f"[SNAP] Verified {INIT_SNAP_CSV} ({len(rows)} rows, {sum(lens.values())} ops)", flush=True)
+    return progs, lens
+
+
+def build_stratified_shards(init_progs: dict[str, str], init_lens: dict[str, int]) -> dict:
+    meta = json.loads(SCORED_META_PATH.read_text(encoding="utf-8"))["puzzles"]
+    puzzles = load_puzzles(str(PUZZLES_CSV))
+
+    covered = set()
+    with COVERED_CSV.open("r", encoding="utf-8", newline="") as f:
+        r = csv.reader(f)
+        hdr = next(r, None)
+        if hdr != ["id", "program"]:
+            raise ValueError(f"Unexpected header in {COVERED_CSV}: {hdr}")
+        for row in r:
+            if len(row) >= 2 and row[0].strip():
+                covered.add(row[0].strip())
+    print(f"[COHORT] Excluding {len(covered)} TASK-74-covered puzzle ids", flush=True)
+
+    items = []
+    for pid, puz in sorted(puzzles.items()):
+        m = meta[pid]
+        fam = m.get("predicted_family", "")
+        max_bits = max(t.bit_length() for t in puz.targets)
+        is_indmix = fam in ("independent", "mixed")
+        if not is_indmix:
+            continue
+        if max_bits < 46 or pid in covered:
+            continue
+        prog = json.loads(init_progs[pid])
+        vr = verify_program(puz, prog)
+        if not vr.valid:
+            raise RuntimeError(f"Invalid warm-start program for {pid}: {vr.error}")
+        pk = int(vr.peak_live_regs)
+        items.append({
+            "id": pid,
+            "family": fam,
+            "max_bits": max_bits,
+            "bit_band": "56-60b" if max_bits >= 56 else "46-55b",
+            "n_targets": len(puz.targets),
+            "ceiling_ratio": round(max(puz.targets) / puz.value_limit, 5),
+            "ceiling_band": m.get("ceiling_band", "unknown"),
+            "init_len": int(init_lens[pid]),
+            "init_peak": pk,
+        })
+
+    if not items:
+        raise RuntimeError("Selected cohort is empty!")
+
+    # Deterministic stratification by (family, -init_peak, -init_len, id), then snake-draft across 4 GPU slots
+    items.sort(key=lambda x: (x["family"], -x["init_peak"], -x["init_len"], x["id"]))
+
+    gpu_buckets: list[list[dict]] = [[], [], [], []]
+    for idx, item in enumerate(items):
+        blk, pos = divmod(idx, 4)
+        slot = pos if (blk % 2 == 0) else (3 - pos)
+        gpu_buckets[slot].append(item)
+
+    # Slots 0,2 -> Shard 0 (gpu0, gpu1); Slots 1,3 -> Shard 1 (gpu0, gpu1)
+    s0_g0 = [x["id"] for x in gpu_buckets[0]]
+    s0_g1 = [x["id"] for x in gpu_buckets[2]]
+    s1_g0 = [x["id"] for x in gpu_buckets[1]]
+    s1_g1 = [x["id"] for x in gpu_buckets[3]]
+    by_id = {x["id"]: x for x in items}
+
+    shards = []
+    for s_idx, (g0, g1) in enumerate(((s0_g0, s0_g1), (s1_g0, s1_g1))):
+        s_ids = g0 + g1
+        fam_cnt = Counter(by_id[pid]["family"] for pid in s_ids)
+        pk_cnt = Counter(str(by_id[pid]["init_peak"]) for pid in s_ids)
+        band_cnt = Counter(by_id[pid]["bit_band"] for pid in s_ids)
+        shards.append({
+            "shard_index": s_idx,
+            "count": len(s_ids),
+            "init_ops": sum(init_lens[pid] for pid in s_ids),
+            "gpu0_ids": g0,
+            "gpu0_ops": sum(init_lens[pid] for pid in g0),
+            "gpu1_ids": g1,
+            "gpu1_ops": sum(init_lens[pid] for pid in g1),
+            "puzzle_ids": s_ids,
+            "families": dict(sorted(fam_cnt.items())),
+            "peaks": dict(sorted(pk_cnt.items())),
+            "bit_bands": dict(sorted(band_cnt.items())),
+        })
+
+    spec = {
+        "cohort_rule": "ALL scored ind+mix with max_bits >= 46 NOT covered by TASK-74 bm_v4_lean_pk46_best.csv",
+        "total_puzzles": len(items),
+        "init_total_ops": sum(x["init_len"] for x in items),
+        "total_targets": sum(x["n_targets"] for x in items),
+        "peaks": dict(sorted(Counter(str(x["init_peak"]) for x in items).items())),
+        "buckets": dict(sorted(Counter(f"{x['family']}_{x['bit_band']}" for x in items).items())),
+        "all_ids": [x["id"] for x in items],
+        "shards": shards,
+        "puzzles": items,
+    }
+    SHARDS_JSON.write_text(json.dumps(spec, indent=2) + "\n", encoding="utf-8")
+    return spec
+
+
+def write_filtered_csv(src: Path, dst: Path, allowed_ids: list[str]) -> int:
+    allowed = set(allowed_ids)
+    progs: dict[str, str] = {}
+    with src.open("r", encoding="utf-8", newline="") as f:
+        r = csv.reader(f)
+        hdr = next(r, None)
+        if not hdr:
+            raise ValueError(f"Empty CSV: {src}")
+        for row in r:
+            if len(row) >= 2 and row[0].strip() in allowed:
+                progs[row[0].strip()] = row[1].strip()
+    written = 0
+    with dst.open("w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f, lineterminator="\n")
+        w.writerow(["id", "program"])
+        for pid in allowed_ids:
+            if pid in progs:
+                w.writerow([pid, progs[pid]])
+                written += 1
+    return written
+
+
+def prepare_snapshot(shards_spec: dict) -> dict:
+    if SNAP_DIR.exists():
+        shutil.rmtree(SNAP_DIR)
+
+    for rel in (
+        "cuda/bilinear_mitm_v4",
+        "cpp/include",
+        "cpp/scheduler",
+        "cpp/triwalk_v8",
+        "warmstart",
+        "pools",
+        "shards",
+    ):
+        (SNAP_DIR / rel).mkdir(parents=True, exist_ok=True)
+
+    # 1. Clean-room cuda/bilinear_mitm_v4 sources ONLY (no .o, no binaries)
+    bm_files = (
+        "Makefile",
+        "arith_utils.hpp",
+        "bilinear_oracle.cuh",
+        "bilinear_oracle.cu",
+        "bilinear_solver.hpp",
+        "bilinear_solver.cpp",
+        "io_csv.hpp",
+        "main.cpp",
+        "ssa_sched.hpp",
+        "test_bilinear_mitm_v4.cpp",
+    )
+    for fname in bm_files:
+        src = WORKSPACE_ROOT / "cuda/bilinear_mitm_v4" / fname
+        if not src.is_file():
+            raise FileNotFoundError(f"Missing bilinear_mitm_v4 source: {src}")
+        shutil.copy2(src, SNAP_DIR / "cuda/bilinear_mitm_v4" / fname)
+
+    # 2. Shared headers + cpp/triwalk_v8 sources ONLY
+    shutil.copy2(WORKSPACE_ROOT / "cpp/include/verifier.hpp", SNAP_DIR / "cpp/include/verifier.hpp")
+    shutil.copy2(WORKSPACE_ROOT / "cpp/scheduler/reg_sched.hpp", SNAP_DIR / "cpp/scheduler/reg_sched.hpp")
+    shutil.copy2(WORKSPACE_ROOT / "cpp/scheduler/Makefile", SNAP_DIR / "cpp/scheduler/Makefile")
+
+    tw8_files = (
+        "Makefile",
+        "io.hpp",
+        "value_set.hpp",
+        "factor_collapse.hpp",
+        "cross_merge.hpp",
+        "rebuilder.hpp",
+        "hub_insert.hpp",
+        "memetic_cross.hpp",
+        "seeder.hpp",
+        "mitm3_local.hpp",
+        "internal_lll_hub.hpp",
+        "midtree_rr.hpp",
+        "exact_d2_bilin.hpp",
+        "exact_d2_v8.hpp",
+        "engine.hpp",
+        "triwalk_cli.cpp",
+    )
+    for fname in tw8_files:
+        src = WORKSPACE_ROOT / "cpp/triwalk_v8" / fname
+        if not src.is_file():
+            raise FileNotFoundError(f"Missing triwalk_v8 source: {src}")
+        shutil.copy2(src, SNAP_DIR / "cpp/triwalk_v8" / fname)
+
+    # 3. Filtered cohort warmstart + diverse parent CSVs (NO competition data/puzzles.csv!)
+    all_ids = shards_spec["all_ids"]
+    init_n = write_filtered_csv(INIT_SNAP_CSV, SNAP_DIR / "warmstart/init_140094.csv", all_ids)
+    assert init_n == len(all_ids), f"Expected {len(all_ids)} warmstart rows, got {init_n}"
+
+    pool_summary = {}
+    for pname, src_path in DIVERSE_POOL_SOURCES:
+        if not src_path.is_file():
+            raise FileNotFoundError(f"Missing pool CSV: {src_path}")
+        dst = SNAP_DIR / "pools" / pname
+        cnt = write_filtered_csv(src_path, dst, all_ids)
+        if cnt == 0:
+            dst.unlink(missing_ok=True)
+        pool_summary[pname] = {"source": str(src_path.relative_to(WORKSPACE_ROOT)), "rows": cnt}
+
+    shutil.copy2(SHARDS_JSON, SNAP_DIR / "shards/unseen46_60b_shards.json")
+
+    runner_path = SNAP_DIR / "bm_v4_lean_worker_runner.py"
+    runner_path.write_text(WORKER_RUNNER_SRC, encoding="utf-8")
+    runner_path.chmod(0o755)
+    return pool_summary
+
+
+def push_kernel_with_retry(worker_dir: Path, accelerator: str, max_attempts: int = 5, retry_sleep_sec: int = 60):
+    import kaggle
+
+    last_err = None
+    for attempt in range(1, max_attempts + 1):
+        t0 = time.perf_counter()
+        resp = kaggle.api.kernels_push(
+            str(worker_dir),
+            timeout=None,
+            acc=accelerator,
+            no_run=False,
+        )
+        push_sec = round(time.perf_counter() - t0, 3)
+        invalid_sources = {
+            "dataset": list(getattr(resp, "invalidDatasetSources", None) or []),
+            "competition": list(getattr(resp, "invalidCompetitionSources", None) or []),
+            "kernel": list(getattr(resp, "invalidKernelSources", None) or []),
+        }
+        if resp is not None and not getattr(resp, "error", None) and not any(invalid_sources.values()):
+            return resp, push_sec, None
+
+        err = str(getattr(resp, "error", None) or f"invalid_sources={invalid_sources}")
+        last_err = err
+        low = err.lower()
+        retryable = any(tok in low for tok in ("maximum", "limit", "throttle", "rate", "concurrent", "busy", "429", "503", "502", "timeout"))
+        if retryable and attempt < max_attempts:
+            print(f"[PUSH RETRY {attempt}/{max_attempts}] transient error ({push_sec}s): {err} — sleeping {retry_sleep_sec}s...", flush=True)
+            time.sleep(retry_sleep_sec)
+            continue
+        return None, push_sec, last_err
+    return None, 0.0, last_err
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--skip-package", action="store_true")
+    parser.add_argument("--accelerator", default="NvidiaTeslaT4")
+    parser.add_argument("--max-push-attempts", type=int, default=5)
+    parser.add_argument("--retry-sleep", type=int, default=60)
+    args = parser.parse_args()
+
+    username = get_username()
+    dataset_ref = f"{username}/{DATASET_SLUG}"
+
+    quota_before = get_quota_summary()
+    print(
+        f"[QUOTA BEFORE] GPU used={quota_before['resources']['GPU']['used_hours']}h "
+        f"remaining={quota_before['resources']['GPU']['remaining_hours']}h",
+        flush=True,
+    )
+
+    init_progs, init_lens = verify_or_create_snapshot()
+    shards_spec = build_stratified_shards(init_progs, init_lens)
+    print(
+        f"[COHORT] n={shards_spec['total_puzzles']} ops={shards_spec['init_total_ops']} "
+        f"targets={shards_spec['total_targets']} peaks={shards_spec['peaks']} buckets={shards_spec['buckets']}",
+        flush=True,
+    )
+    for s in shards_spec["shards"]:
+        print(
+            f"[SHARD {s['shard_index']}] n={s['count']} ops={s['init_ops']} "
+            f"(gpu0={len(s['gpu0_ids'])}/{s['gpu0_ops']}, gpu1={len(s['gpu1_ids'])}/{s['gpu1_ops']}) "
+            f"fam={s['families']} peaks={s['peaks']}",
+            flush=True,
+        )
+
+    pkg_info = None
+    pool_summary = {}
+    if not args.skip_package:
+        pool_summary = prepare_snapshot(shards_spec)
+        print("[POOLS]", json.dumps(pool_summary), flush=True)
+        staged = build_staged_dataset(
+            slug=DATASET_SLUG,
+            title=DATASET_TITLE,
+            username=username,
+            includes=["cuda", "cpp", "warmstart", "pools", "shards", "bm_v4_lean_worker_runner.py"],
+            workspace_root=SNAP_DIR,
+        )
+        print(
+            f"[PKG] staged {staged['file_count']} files, {staged['tar_bytes']} bytes, "
+            f"sha256={staged['tar_sha256'][:16]}...",
+            flush=True,
+        )
+        if not args.dry_run:
+            pushed = push_private_dataset(
+                stage_dir=Path(str(staged["stage_dir"])),
+                dataset_ref=dataset_ref,
+                version_notes="TASK-75 BM v4-Lean (50s/p, 8192MiB Bloom, Soft-Reg-Cap <=54) + TW8 (40s/p, 6-parent pool) on 155 unseen max_bits>=46 ind+mix puzzles",
+                wait_ready=True,
+                wait_timeout=180,
+            )
+            if not pushed.get("is_private"):
+                raise RuntimeError(f"SECURITY FAILURE: dataset {dataset_ref} is not private!")
+            print(
+                f"[PKG] pushed PRIVATE {dataset_ref} v{pushed['version_number']} "
+                f"status={pushed['status']} upload={pushed['upload_sec']}s wait={pushed['ready_wait_sec']}s",
+                flush=True,
+            )
+            pkg_info = {"staged": staged, "pushed": pushed}
+        else:
+            pkg_info = {"staged": staged, "pushed": None}
+
+    workers = []
+    for s in shards_spec["shards"]:
+        s_idx = s["shard_index"]
+        slug_tail = f"{KERNEL_PREFIX}-{s_idx:02d}"
+        kernel_ref = f"{username}/{slug_tail}"
+        worker_dir = DEFAULT_GENERATED_DIR / BATCH_ID / f"worker_{s_idx:02d}"
+        worker_dir.mkdir(parents=True, exist_ok=True)
+
+        run_cmd = "python3 /tmp/santa_work/bm_v4_lean_worker_runner.py {shard_spec}"
+        worker_cfg = {
+            "batch_id": BATCH_ID,
+            "shard_index": s_idx,
+            "num_shards": 2,
+            "split": "unseen46_60b_indmix",
+            "puzzle_ids": s["puzzle_ids"],
+            "mode": "gpu",
+            "threads": 4,
+            "time_budget_sec": 5400,
+            "build_timeout_sec": 600,
+            "competition_slug": COMPETITION_SLUG,
+            "dataset_ref": dataset_ref,
+            "build_cmd": "",
+            "run_cmd": run_cmd,
+        }
+        (worker_dir / "worker.py").write_text(render_worker_script(worker_cfg), encoding="utf-8")
+
+        meta = {
+            "id": kernel_ref,
+            "title": slugify_title_from_slug(slug_tail),
+            "code_file": "worker.py",
+            "language": "python",
+            "kernel_type": "script",
+            "is_private": True,
+            "enable_gpu": True,
+            "enable_tpu": False,
+            "enable_internet": False,
+            "machine_shape": args.accelerator,
+            "dataset_sources": [dataset_ref],
+            "competition_sources": [COMPETITION_SLUG],
+            "kernel_sources": [],
+            "model_sources": [],
+        }
+        enforce_private_kernel_metadata(meta)
+        (worker_dir / "kernel-metadata.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+        w_rec = {
+            "shard_index": s_idx,
+            "kernel_ref": kernel_ref,
+            "worker_dir": str(worker_dir),
+            "puzzle_ids": s["puzzle_ids"],
+            "count": s["count"],
+            "init_ops": s["init_ops"],
+            "version_number": None,
+            "server_privacy_check": None,
+            "completed": False,
+            "failed": False,
+        }
+
+        if not args.dry_run:
+            resp, push_sec, err = push_kernel_with_retry(
+                worker_dir, args.accelerator, max_attempts=args.max_push_attempts, retry_sleep_sec=args.retry_sleep
+            )
+            if err:
+                raise RuntimeError(f"Failed to push {kernel_ref}: {err}")
+            ver = getattr(resp, "versionNumber", None) or getattr(resp, "version_number", None)
+            srv = verify_kernel_private_on_server(kernel_ref)
+            if not srv.get("is_private"):
+                raise RuntimeError(f"SECURITY FAILURE: server reports {kernel_ref} is not private!")
+            w_rec["version_number"] = ver or srv.get("current_version_number")
+            w_rec["push_sec"] = push_sec
+            w_rec["server_privacy_check"] = srv
+            print(
+                f"[PUSHED PRIVATE] {kernel_ref} v{w_rec['version_number']} "
+                f"is_private={srv['is_private']} gpu={srv['enable_gpu']} net={srv['enable_internet']} "
+                f"shape={srv['machine_shape']} ({push_sec}s)",
+                flush=True,
+            )
+        workers.append(w_rec)
+
+    manifest = {
+        "batch_id": BATCH_ID,
+        "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "mode": "gpu",
+        "accelerator": args.accelerator,
+        "dataset_ref": dataset_ref,
+        "competition_slug": COMPETITION_SLUG,
+        "total_puzzles": shards_spec["total_puzzles"],
+        "init_total_ops": shards_spec["init_total_ops"],
+        "init_snap_csv": str(INIT_SNAP_CSV),
+        "shards_json": str(SHARDS_JSON),
+        "quota_before": quota_before,
+        "pool_summary": pool_summary,
+        "package_info": pkg_info,
+        "workers": workers,
+    }
+    MANIFEST_PATH.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    print(f"[MANIFEST] Wrote {MANIFEST_PATH}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
