@@ -106,6 +106,21 @@ cuda/bilinear_mitm_v5/bilinear_mitm_v5
 cuda/bilinear_mitm_v5/test_bilinear_mitm_v5
 cuda/cosynth_gpu/cosynth_gpu
 cuda/cosynth_gpu/test_cosynth_gpu
+cpp/lab_algebraic/lab_algebraic
+cpp/lab_algebraic/test_lab_algebraic
+cpp/lab_constructive/lab_constructive
+cpp/lab_constructive/test_lab_constructive
+cpp/struct_decomp_v2/extract_hg
+cpp/struct_decomp_v2/compile_dag
+cpp/struct_decomp_v2/test_struct_decomp_v2
+cpp/trunk_sa_v2/trunk_sa_v2
+cpp/trunk_sa_v2/test_trunk_sa_v2
+cpp/trunk_sa_v3/trunk_sa_v3
+cpp/trunk_sa_v3/test_trunk_sa_v3
+cuda/hcub_slp_gpu/hcub_slp_gpu
+cuda/hcub_slp_gpu/test_hcub_slp_gpu
+cuda/stamppool_gpu/stamppool_gpu
+cuda/stamppool_gpu/test_stamppool_gpu
 
 # Unfinished experimental prototypes
 cuda/bilinear_mitm/

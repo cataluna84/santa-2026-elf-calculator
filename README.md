@@ -25,20 +25,21 @@ Built with **C++20**, **CUDA (`sm_75`)**, **Python (OR-Tools CP-SAT, NumPy, SciP
 | Waves 16–17 (`Triwalk v7/v8` Exact-`D2` + `Rolling-Synth v3.1 s1`) | 140,998 | 5.241 | 0.0946× | — | Implicit zero-RAM `~103M` `D2(V_rem)` oracle (`Move 17/17B-rev/18`), `shard-01` `-235`, `TW7 474p` `-123` |
 | Waves 19–21 (`Bilinear-MITM v4/v5` + `Triwalk v9` + `MinPeakSched`) | 138,983 | 5.166 | 0.0933× | — | 8 GiB `D2/D3` blocked Bloom GPU `BM v4/v5-Lean`, `Triwalk v9` soft-cap rescue, `pk48` 53→11 (`138,983` live ref `60202815`) |
 | Wave 22 (`StructInv` Exact Generator-Inversion + Cold-Basin Harvest) | 138,675 | 5.155 | 0.0930× | — | Zero-GPU disjoint structural basins + `Triwalk v9` (`-308` ops across 105 puzzles; live Kaggle LB ref `60216021`) |
-| Wave 23 (`Beam-MITM GPU` Multi-Step Backward Peel + Full-`D2` Stream) | **138,669** | **5.155** | **0.0930×** | — | Zero-truncation `D2` Bloom, 6-op backward peel beam, 100% `D2` streaming & 2-target `pair_ripout` (`-6` ops on 60b pilot) |
+| Wave 23 (`Beam-MITM GPU` Multi-Step Backward Peel + Full-`D2` Stream) | 138,669 | 5.155 | 0.0930× | — | Zero-truncation `D2` Bloom, 6-op backward peel beam, 100% `D2` streaming & 2-target `pair_ripout` (`-6` ops on 60b pilot) |
+| Waves 24–28 (`StampPool-GPU`, `Struct-Decompose-v2`, `Hcub-SLP`, `Lab Constructive/Algebraic`, `TrunkSA v2/v3`) | **138,648** | **5.154** | **0.0930×** | — | Disjoint cold `Chokudai Beam + TrunkSA` breakthrough on `<=25b` (`-12` ops), `Hcub-SLP` (`-5`, `pk48` 14→13), verified live on Kaggle LB ref `60276428` |
 
-**Total Reduction:** **`-1,351,710` ops (`-90.7%`)** vs official sample baseline, **`-38,420` ops (`-21.7%`)** vs Clean-Room Baseline #1, **`-18,288` ops** vs Wave 3 live submission (`138,675` verified live on Kaggle LB, ref `60216021`).
+**Total Reduction:** **`-1,351,731` ops (`-90.7%`)** vs official sample baseline, **`-38,441` ops (`-21.7%`)** vs Clean-Room Baseline #1, **`-18,309` ops** vs Wave 3 live submission (`138,648` verified live on Kaggle LB, ref `60276428`).
 
-### Per-Family Breakdown at Clean-Room Head (`138,669` ops)
+### Per-Family Breakdown at Clean-Room Head (`138,648` ops)
 
 | Puzzle Family | Puzzles | Targets | Total Ops | Ops / Target | Peak-48 Count | Primary Solvers |
 |---|---:|---:|---:|---:|---:|---|
 | `tiny` | 16 | 45 | 57 | 1.267 | 0 | Exact BFS / `Constructor` |
-| `multiplicative` | 229 | 6,058 | 20,838 | 3.440 | 0 | `StructInv` + `StructSolver v3–v6` + `Triwalk v9` + `CP-SAT` |
-| `shared` | 281 | 7,584 | 27,973 | 3.688 | 0 | `StructInv` + `StructSolver v3–v6` + `Triwalk v9` + `CP-SAT` |
-| `mixed` | 232 | 6,405 | 40,300 | 6.292 | 4 | `Bilinear-MITM v4/v5` + `Beam-MITM GPU` + `StructInv` + `Triwalk v9` |
-| `independent` | 242 | 6,809 | 49,501 | 7.270 | 10 | `Bilinear-MITM v4/v5` + `Beam-MITM GPU` + `GPU-Synth v2` + `Triwalk v9` |
-| **Total (`scored`)** | **1,000** | **26,902** | **138,669** | **5.155** | **14** | **All 1,000/1,000 strictly valid (`max_len=309/4096`, `max_bytes=4,431`)** |
+| `multiplicative` | 229 | 6,058 | 20,834 | 3.439 | 0 | `StructInv` + `StructSolver v3–v6` + `Lab Constructive` + `Triwalk v9` |
+| `shared` | 281 | 7,585 | 27,969 | 3.687 | 0 | `StructInv` + `StructSolver v3–v6` + `Lab Constructive` + `Triwalk v9` |
+| `mixed` | 232 | 6,405 | 40,297 | 6.292 | 3 | `Bilinear-MITM v4/v5` + `Hcub-SLP` + `Beam-MITM GPU` + `Triwalk v9` |
+| `independent` | 242 | 6,809 | 49,491 | 7.269 | 10 | `Bilinear-MITM v4/v5` + `Hcub-SLP` + `Lab Constructive` + `Triwalk v9` |
+| **Total (`scored`)** | **1,000** | **26,902** | **138,648** | **5.154** | **13** | **All 1,000/1,000 strictly valid (`max_len=309/4096`, `max_bytes=4,431`)** |
 
 ---
 
