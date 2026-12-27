@@ -1,0 +1,121 @@
+.version 7.0
+.target sm_75
+.address_size 64
+.visible .entry delete(
+ .param .u64 values, .param .u64 tags, .param .u64 banned, .param .u64 arcs,
+ .param .u64 lengths, .param .u64 summary, .param .u64 witness, .param .u64 stats,
+ .param .u64 limit, .param .u32 count, .param .u32 stride, .param .u32 stage,
+ .param .u32 base, .param .u32 width, .param .u32 row0
+){
+.shared .align 4 .u32 level[256];
+.reg .b64 vals, flags, skips, edges, sizes, results, paths, ctr, cap, addr, tmp, x, y, v, high, old;
+.reg .b32 n, pitch, mode, block, lane, i, w, j, a, b, op, lo, hi, mid, slot, tag, id, encoded;
+.reg .b32 s0, loc, ban, item, qa, qb, pa, pb, d, round, deg, present, fresh, prior, end, chosen;
+.reg .pred p, q, active, changed, anychange;
+ld.param.u64 vals,[values]; ld.param.u64 flags,[tags]; ld.param.u64 skips,[banned];
+ld.param.u64 edges,[arcs]; ld.param.u64 sizes,[lengths]; ld.param.u64 results,[summary];
+ld.param.u64 paths,[witness]; ld.param.u64 ctr,[stats]; ld.param.u64 cap,[limit];
+ld.param.u32 n,[count]; ld.param.u32 pitch,[stride]; ld.param.u32 mode,[stage];
+mov.u32 block,%ctaid.x; mov.u32 lane,%tid.x;
+ld.param.u32 i,[base]; ld.param.u32 w,[width];
+setp.ne.u32 p,mode,0; @p bra CLOSURE;
+mad.lo.u32 j,block,256,lane; setp.ge.u32 p,j,w; @p ret;
+atom.global.add.u32 slot,[ctr],1;
+add.u32 i,i,j; div.u32 a,i,n; rem.u32 b,i,n; setp.lt.u32 p,a,b; @p ret;
+mul.wide.u32 tmp,a,8; add.u64 addr,vals,tmp; ld.global.u64 x,[addr];
+mul.wide.u32 tmp,b,8; add.u64 addr,vals,tmp; ld.global.u64 y,[addr];
+mov.u32 op,0;
+OPERATION:
+setp.eq.u32 p,op,1; @p bra SUB;
+setp.eq.u32 p,op,2; @p bra MUL;
+setp.eq.u32 p,op,3; @p bra DIV;
+add.u64 v,x,y; bra CHECK;
+SUB:
+sub.u64 v,x,y; bra CHECK;
+MUL:
+mul.hi.u64 high,x,y; setp.ne.u64 p,high,0; @p bra AGAIN;
+mul.lo.u64 v,x,y; bra CHECK;
+DIV:
+div.u64 v,x,y; mul.lo.u64 high,v,y; setp.ne.u64 p,high,x; @p ret;
+CHECK:
+setp.eq.u64 p,v,0; @p bra AGAIN;
+setp.gt.u64 p,v,cap; @p bra AGAIN;
+setp.eq.u64 p,v,x; @p bra AGAIN;
+setp.eq.u64 p,v,y; @p bra AGAIN;
+mov.u32 lo,0; mov.u32 hi,n;
+FIND:
+setp.ge.u32 p,lo,hi; @p bra AGAIN;
+add.u32 mid,lo,hi; shr.u32 mid,mid,1;
+mul.wide.u32 tmp,mid,8; add.u64 addr,vals,tmp; ld.global.u64 old,[addr];
+setp.eq.u64 p,v,old; @p bra KEEP;
+setp.lt.u64 p,v,old; @p mov.u32 hi,mid; @!p add.u32 lo,mid,1; bra FIND;
+KEEP:
+mul.wide.u32 tmp,mid,4; add.u64 addr,sizes,tmp;
+atom.global.add.u32 slot,[addr],1; setp.ge.u32 p,slot,pitch; @p bra FAILED;
+mad.lo.u32 slot,mid,pitch,slot;
+shl.b32 encoded,op,16; mad.lo.u32 encoded,b,256,encoded; add.u32 encoded,encoded,a;
+mul.wide.u32 tmp,slot,4; add.u64 addr,edges,tmp; st.global.u32 [addr],encoded;
+AGAIN:
+add.u32 op,op,1; setp.lt.u32 p,op,4; @p bra OPERATION;
+ret;
+FAILED:
+atom.global.add.u32 slot,[ctr+4],1; ret;
+
+CLOSURE:
+mov.u32 id,%ctaid.y; add.u32 id,id,i;
+mul.wide.u32 tmp,id,4; add.u64 addr,skips,tmp; ld.global.u32 ban,[addr];
+mov.u32 s0,level; mad.lo.u32 loc,lane,4,s0;
+setp.lt.u32 active,lane,n;
+mov.u32 tag,0; mov.u32 deg,0; mov.u32 chosen,0xffffffff;
+mul.wide.u32 tmp,lane,4; add.u64 addr,flags,tmp; @active ld.global.u32 tag,[addr];
+add.u64 addr,sizes,tmp; @active ld.global.u32 deg,[addr];
+and.b32 d,tag,1; setp.eq.u32 p,lane,ban; @p mov.u32 d,0;
+mul.lo.u32 prior,lane,pitch;
+st.shared.u32 [loc],d; bar.sync 0;
+mov.u32 round,1;
+FIX:
+setp.lt.u32 changed,lane,0;
+setp.ne.u32 p,d,0; @p bra SYNC;
+setp.eq.u32 p,lane,ban; @p bra SYNC;
+mov.u32 j,0;
+LOOK:
+setp.ge.u32 p,j,deg; @p bra SYNC;
+add.u32 slot,prior,j; mul.wide.u32 tmp,slot,4; add.u64 addr,edges,tmp;
+ld.global.u32 item,[addr]; and.b32 a,item,255; shr.b32 b,item,8; and.b32 b,b,255;
+mad.lo.u32 pa,a,4,s0; mad.lo.u32 pb,b,4,s0;
+ld.shared.u32 qa,[pa]; ld.shared.u32 qb,[pb];
+min.u32 slot,qa,qb; setp.ne.u32 changed,slot,0; @changed bra SYNC;
+add.u32 j,j,1; bra LOOK;
+SYNC:
+bar.sync 0;
+@changed mov.u32 chosen,item;
+@changed add.u32 d,round,1;
+@changed st.shared.u32 [loc],d;
+bar.red.or.pred anychange,0,changed;
+add.u32 round,round,1;
+setp.lt.u32 p,round,n; and.pred p,p,anychange; @p bra FIX;
+bar.sync 0;
+@!active ret;
+mov.u32 j,0; mov.u32 present,0; mov.u32 fresh,0;
+COUNT:
+setp.ge.u32 p,j,deg; @p bra OUTPUT;
+add.u32 slot,prior,j; mul.wide.u32 tmp,slot,4; add.u64 addr,edges,tmp;
+ld.global.u32 item,[addr]; and.b32 a,item,255; shr.b32 b,item,8; and.b32 b,b,255;
+add.u32 j,j,1;
+setp.eq.u32 p,a,ban; setp.eq.u32 q,b,ban; or.pred p,p,q; @p bra COUNT;
+add.u32 present,present,1;
+mad.lo.u32 pa,a,4,s0; mad.lo.u32 pb,b,4,s0;
+ld.shared.u32 qa,[pa]; ld.shared.u32 qb,[pb];
+min.u32 slot,qa,qb; setp.eq.u32 p,slot,0; @p bra COUNT;
+max.u32 slot,qa,qb; setp.ge.u32 p,slot,d; @p bra COUNT;
+mul.wide.u32 tmp,a,4; add.u64 addr,flags,tmp; ld.global.u32 qa,[addr];
+mul.wide.u32 tmp,b,4; add.u64 addr,flags,tmp; ld.global.u32 qb,[addr];
+or.b32 tag,qa,qb; and.b32 tag,tag,2; setp.ne.u32 p,tag,0; @p add.u32 fresh,fresh,1;
+bra COUNT;
+OUTPUT:
+mad.lo.u32 slot,id,n,lane;
+shl.b32 item,present,9; shl.b32 tag,fresh,20; or.b32 item,item,tag; or.b32 item,item,d;
+mul.wide.u32 tmp,slot,4; add.u64 addr,results,tmp; st.global.u32 [addr],item;
+add.u64 addr,paths,tmp; st.global.u32 [addr],chosen;
+atom.global.add.u32 j,[ctr+8],1;
+}
