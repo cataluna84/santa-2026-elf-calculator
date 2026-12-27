@@ -148,18 +148,39 @@ def _harvest_json_obj(obj, out: dict, stats: dict) -> None:
                 _harvest_json_obj(item, out, stats)
 
 
+def _harvest_json_lines(stream, out: dict, stats: dict) -> None:
+    # Bound each record, not the whole file. Never parse an oversized record's tail.
+    limit = MAX_CSV_FIELD + 2  # allow CRLF
+    while line := stream.readline(limit):
+        record = line.removesuffix(b"\n").removesuffix(b"\r")
+        if len(record) > MAX_CSV_FIELD:
+            stats["parse_errors"] += 1
+            while line and not line.endswith(b"\n"):
+                line = stream.readline(limit)
+            continue
+        if not record.strip():
+            continue
+        try:
+            _harvest_json_obj(json.loads(record.decode("utf-8")), out, stats)
+        except (ValueError, RecursionError):
+            stats["parse_errors"] += 1
+
+
 def extract_from_json(path: Path, out: dict, stats: dict) -> None:
+    before = stats["rows"]
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            text = f.read(MAX_CSV_FIELD + 1)
-        if len(text) > MAX_CSV_FIELD:
-            return
-        obj = json.loads(text)
-    except (json.JSONDecodeError, ValueError, OSError, UnicodeDecodeError):
+        if path.suffix.lower() == ".jsonl":
+            with path.open("rb") as f:
+                _harvest_json_lines(f, out, stats)
+        else:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                text = f.read(MAX_CSV_FIELD + 1)
+            if len(text) > MAX_CSV_FIELD:
+                return
+            _harvest_json_obj(json.loads(text), out, stats)
+    except (ValueError, OSError, RecursionError):
         stats["parse_errors"] += 1
         return
-    before = stats["rows"]
-    _harvest_json_obj(obj, out, stats)
     if stats["rows"] == before:
         stats.setdefault("skipped_no_id_program", []).append(str(path))
 
