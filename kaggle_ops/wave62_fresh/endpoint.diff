@@ -1,0 +1,22 @@
+--- a/cpp/triwalk_v11/engine.hpp
++++ b/cpp/triwalk_v11/engine.hpp
+@@ -1377,4 +1377,7 @@
+ struct IslandResult {
++    std::vector<reg_sched::Instruction> endpoint;
++    uint64_t final_iterations = 0;
++    int final_state_length = 0;
+     std::vector<uint64_t> best_V;
+     reg_sched::ScheduleResult best_sched;
+     int best_len = std::numeric_limits<int>::max();
+@@ -5342,6 +5345,10 @@
+         }
+     }
+-
++
++    ir.endpoint = cur_prog;
++    ir.final_iterations = iter;
++    ir.final_state_length = cur_len;
++
+     // Final rescue on best_soft_V (if soft-register walk found a shorter DAG!)
+     if (!best_soft_V.empty() && best_soft_len < ir.best_len) {
+         std::vector<uint64_t> sV = best_soft_V;
