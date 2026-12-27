@@ -1,0 +1,332 @@
+.version 7.0
+.target sm_75
+.address_size 64
+
+.visible .entry join(
+    .param .u64 values, .param .u64 parents, .param .u64 keys, .param .u64 refs,
+    .param .u64 stats, .param .u64 queries, .param .u64 coverage, .param .u64 hits,
+    .param .u64 cap, .param .u64 roots, .param .u64 hist, .param .u64 info, .param .u64 plans, .param .u32 mask, .param .u32 capacity, .param .u32 seed,
+    .param .u32 n, .param .u32 stage, .param .u32 offset, .param .u32 width,
+    .param .u32 startq
+){
+.reg .b64 vals, par, table, ref, stat, qs, visited, pairs, limit, x, y, v, hi, tmp, addr, old, scale;
+.reg .b32 m, size, k, mode, row, ia, ib, op, i, j, slot, h, stamp, cnt, endop, outid, spin, w;
+.reg .pred p, build, init, test;
+ld.param.u64 vals,[values]; ld.param.u64 par,[parents];
+ld.param.u64 table,[keys]; ld.param.u64 ref,[refs];
+ld.param.u64 stat,[stats]; ld.param.u64 qs,[queries];
+ld.param.u64 visited,[coverage]; ld.param.u64 pairs,[hits];
+ld.param.u64 limit,[cap]; ld.param.u32 m,[mask]; ld.param.u32 size,[capacity];
+ld.param.u32 k,[n]; ld.param.u32 mode,[stage]; ld.param.u32 w,[width];
+ld.param.u32 i,[offset];
+mov.u32 h,%ctaid.x; mov.u32 j,%tid.x; mad.lo.u32 j,h,128,j;
+setp.ge.u32 p,j,w; @p ret;
+add.u32 i,i,j;
+setp.eq.u32 test,mode,3;
+setp.eq.u32 init,mode,0;
+setp.lt.u32 build,mode,3;
+mov.u32 endop,4;
+mov.u32 op,0;
+mov.u32 ia,i;
+@test bra SCAN;
+@init bra SOURCE;
+setp.eq.u32 p,mode,1;
+selp.u32 j,0,1,p;
+add.u32 j,k,j;
+div.u32 ia,i,j;
+rem.u32 ib,i,j;
+@!p add.u32 ia,ia,k;
+@!p bra NEXT;
+setp.gt.u32 p,ib,ia; @p ret;
+NEXT:
+mul.wide.u32 tmp,ib,8; add.u64 addr,vals,tmp; ld.global.u64 y,[addr];
+bra SOURCE;
+SCAN:
+ld.param.u32 row,[startq]; mov.u32 h,%ctaid.y; add.u32 row,row,h;
+mul.wide.u32 tmp,row,8; add.u64 addr,qs,tmp; ld.global.u64 y,[addr];
+setp.ne.u32 p,j,0; @p bra SOURCE;
+mul.wide.u32 tmp,row,4; add.u64 addr,visited,tmp;
+atom.global.add.u32 h,[addr],w;
+SOURCE:
+mul.wide.u32 tmp,ia,8; add.u64 addr,vals,tmp; ld.global.u64 x,[addr];
+@init mov.u64 v,x;
+@init bra HASH;
+@test bra ASK;
+setp.eq.u32 p,ib,k; @p mov.u64 y,x;
+GENERATE:
+setp.eq.u32 p,op,1; @p bra SUB;
+setp.eq.u32 p,op,2; @p bra MUL;
+setp.eq.u32 p,op,3; @p bra DIV;
+add.u64 v,x,y; mov.u32 stamp,0; bra VALID;
+SUB:
+setp.gt.u64 p,x,y;
+selp.u32 stamp,1,2,p;
+@p sub.u64 v,x,y; @!p sub.u64 v,y,x; bra VALID;
+MUL:
+mul.hi.u64 hi,x,y; setp.ne.u64 p,hi,0; @p bra AGAIN;
+mul.lo.u64 v,x,y; mov.u32 stamp,3; bra VALID;
+DIV:
+setp.ge.u64 p,x,y;
+selp.u32 stamp,4,5,p;
+selp.u64 hi,x,y,p; selp.u64 tmp,y,x,p;
+div.u64 v,hi,tmp; mul.lo.u64 tmp,v,tmp;
+setp.ne.u64 p,tmp,hi; @p ret; bra VALID;
+
+ASK:
+setp.eq.u64 p,x,y;
+@p mov.u32 stamp,6; @p mov.u32 outid,ia; @p bra REPORT;
+INVERT:
+setp.eq.u32 p,op,1; @p bra DIFFERENCE;
+setp.eq.u32 p,op,2; @p bra PRODUCT;
+setp.eq.u32 p,op,3; @p bra QUOTIENT;
+sub.u64 v,y,x;
+setp.lt.u64 p,v,x; @p bra AGAIN;
+mov.u32 stamp,0; bra VALID;
+DIFFERENCE:
+add.u64 v,x,y; mov.u32 stamp,2; bra VALID;
+PRODUCT:
+div.u64 v,y,x; setp.lt.u64 p,v,x; @p bra AGAIN;
+mul.lo.u64 tmp,v,x; setp.ne.u64 p,tmp,y; @p bra AGAIN;
+mov.u32 stamp,3; bra VALID;
+QUOTIENT:
+mul.hi.u64 hi,x,y; setp.ne.u64 p,hi,0; @p ret;
+mul.lo.u64 v,x,y; mov.u32 stamp,5;
+VALID:
+setp.eq.u64 p,v,0; @p bra AGAIN;
+setp.gt.u64 p,v,limit; @p bra AGAIN;
+HASH:
+ld.param.u32 h,[seed];
+shr.u64 tmp,v,32; xor.b64 tmp,tmp,v; cvt.u32.u64 slot,tmp;
+xor.b32 slot,slot,h; mul.lo.u32 slot,slot,0x7feb352d;
+shr.u32 h,slot,15; xor.b32 slot,slot,h;
+mul.lo.u32 slot,slot,0x846ca68b; shr.u32 h,slot,16;
+xor.b32 slot,slot,h; and.b32 slot,slot,m;
+mov.u32 spin,0;
+PROBE:
+mul.wide.u32 tmp,slot,8; add.u64 addr,table,tmp;
+@build atom.global.cas.b64 old,[addr],0,v;
+@test ld.global.u64 old,[addr];
+setp.eq.u64 p,old,0; @p bra EMPTY;
+setp.eq.u64 p,old,v; @p bra FOUND;
+add.u32 slot,slot,1; and.b32 slot,slot,m;
+add.u32 spin,spin,1; setp.lt.u32 p,spin,128; @p bra PROBE;
+atom.global.add.u32 h,[stat+4],1; ret;
+EMPTY:
+@test bra AGAIN;
+mov.u32 outid,ia;
+@init bra LINK;
+atom.global.add.u32 outid,[stat],1;
+setp.ge.u32 p,outid,size; @p bra FULL;
+mul.wide.u32 tmp,outid,8; add.u64 addr,vals,tmp; st.global.u64 [addr],v;
+shl.b32 h,ia,12; mad.lo.u32 h,ib,8,h; add.u32 h,h,stamp;
+mul.wide.u32 tmp,outid,4; add.u64 addr,par,tmp; st.global.u32 [addr],h;
+LINK:
+mul.wide.u32 tmp,slot,4; add.u64 addr,ref,tmp; st.global.u32 [addr],outid;
+atom.global.max.u32 h,[stat+12],spin;
+@init ret; bra AGAIN;
+FULL:
+atom.global.add.u32 h,[stat+8],1; ret;
+FOUND:
+@build bra AGAIN;
+mul.wide.u32 tmp,slot,4; add.u64 addr,ref,tmp; ld.global.u32 outid,[addr];
+REPORT:
+ld.param.u64 tmp,[roots]; setp.ne.u64 p,tmp,0; @p bra MENU;
+atom.global.add.u32 cnt,[stat+16],1;
+setp.ge.u32 p,cnt,4096; @p ret;
+mul.wide.u32 tmp,cnt,16; add.u64 addr,pairs,tmp;
+st.global.v4.u32 [addr],{row,ia,outid,stamp};
+setp.eq.u32 p,stamp,6; @p bra INVERT;
+AGAIN:
+add.u32 op,op,1; setp.ge.u32 p,op,endop; @p ret;
+@test bra INVERT;
+bra GENERATE;
+MENU:
+{
+.reg .b64 rr,counts,metadata,tab,ptr,off,ai,bj,pi,pj,z,tgt,cmp,last,privateSide;
+.reg .b32 j1,root,anchor,sign,one,cost,localid,idx1,idx2,nth,cc,tag;
+.reg .pred bad,ok,isdir,isval;
+ld.param.u64 rr,[roots]; ld.param.u64 counts,[hist];
+ld.param.u64 metadata,[info]; ld.param.u64 tab,[plans];
+atom.global.add.u32 cc,[counts+24],1;
+mul.wide.u32 off,row,16; add.u64 ptr,metadata,off;
+ld.global.v4.u32 {root,anchor,sign,tag},[ptr];
+mul.wide.u32 off,root,8; add.u64 ptr,rr,off; ld.global.u64 tgt,[ptr];
+ld.global.u32 one,[counts+128];
+setp.eq.u32 isdir,sign,6;
+setp.eq.u32 isval,stamp,6;
+mov.u64 ai,0; mov.u64 bj,0; mov.u64 pi,0; mov.u64 pj,0; mov.u64 z,0;
+setp.lt.u32 ok,ia,k; @ok bra WITNESS_Y;
+mov.u64 ai,x;
+setp.lt.u32 ok,ia,one; @ok bra WITNESS_Y;
+mul.wide.u32 off,ia,4; add.u64 ptr,par,off; ld.global.u32 idx1,[ptr]; shr.u32 idx1,idx1,12;
+mul.wide.u32 off,idx1,8; add.u64 ptr,vals,off; ld.global.u64 pi,[ptr];
+WITNESS_Y:
+@isval bra WITNESS_Z;
+setp.lt.u32 ok,outid,k; @ok bra WITNESS_Z;
+mul.wide.u32 off,outid,8; add.u64 ptr,vals,off; ld.global.u64 bj,[ptr];
+setp.lt.u32 ok,outid,one; @ok bra WITNESS_Z;
+mul.wide.u32 off,outid,4; add.u64 ptr,par,off; ld.global.u32 idx2,[ptr]; shr.u32 idx2,idx2,12;
+mul.wide.u32 off,idx2,8; add.u64 ptr,vals,off; ld.global.u64 pj,[ptr];
+WITNESS_Z:
+@!isdir mov.u64 z,y;
+and.pred ok,isdir,isval; @ok mov.u64 ai,0;
+mov.u32 j1,0;
+CHECK:
+mul.wide.u32 off,j1,8; add.u64 ptr,rr,off; ld.global.u64 cmp,[ptr];
+setp.eq.u64 ok,cmp,0; @ok bra CHECK2;
+setp.eq.u64 bad,ai,cmp;
+setp.eq.u64 ok,bj,cmp; or.pred bad,bad,ok;
+setp.eq.u64 ok,pi,cmp; or.pred bad,bad,ok;
+setp.eq.u64 ok,pj,cmp; or.pred bad,bad,ok;
+setp.eq.u64 ok,z,cmp; or.pred bad,bad,ok;
+@bad bra DENY;
+CHECK2:
+add.u32 j1,j1,1;
+setp.eq.u32 ok,j1,4; @ok mov.u32 j1,6;
+setp.lt.u32 ok,j1,8; @ok bra CHECK;
+// Deduplicate non-kept outputs within this one construction.
+setp.eq.u64 ok,pi,pj; @ok mov.u64 pj,0;
+setp.eq.u64 ok,ai,bj; @ok mov.u64 bj,0;
+setp.eq.u64 ok,ai,pj; @ok mov.u64 pj,0;
+setp.eq.u64 ok,bj,pi; @ok mov.u64 pi,0;
+setp.eq.u64 ok,z,ai; @ok mov.u64 z,0;
+setp.eq.u64 ok,z,bj; @ok mov.u64 z,0;
+setp.eq.u64 ok,z,pi; @ok mov.u64 z,0;
+setp.eq.u64 ok,z,pj; @ok mov.u64 z,0;
+mov.u32 cost,1;
+setp.ne.u64 ok,ai,0; @ok add.u32 cost,cost,1;
+setp.ne.u64 ok,bj,0; @ok add.u32 cost,cost,1;
+setp.ne.u64 ok,pi,0; @ok add.u32 cost,cost,1;
+setp.ne.u64 ok,pj,0; @ok add.u32 cost,cost,1;
+setp.ne.u64 ok,z,0; @ok add.u32 cost,cost,1;
+mad.lo.u32 j1,root,6,cost;
+mul.wide.u32 off,j1,4; add.u64 ptr,counts,off;
+atom.global.add.u32 nth,[ptr+28],1;
+setp.ge.u32 ok,nth,32; @ok bra END_MENU;
+mul.wide.u32 off,root,4; add.u64 ptr,counts,off;
+atom.global.add.u32 localid,[ptr],1;
+mad.lo.u32 j1,root,256,localid;
+mul.wide.u32 off,j1,128; add.u64 ptr,tab,off;
+st.global.v4.u32 [ptr],{cost,row,ia,outid};
+st.global.u32 [ptr+16],stamp; mov.u32 cc,0; st.global.u32 [ptr+20],cc;
+st.global.u64 [ptr+24],tgt;
+add.u64 ptr,ptr,32;
+setp.ne.u64 ok,ai,0; @ok st.global.u64 [ptr],ai; @ok add.u64 ptr,ptr,8;
+setp.ne.u64 ok,bj,0; @ok st.global.u64 [ptr],bj; @ok add.u64 ptr,ptr,8;
+setp.ne.u64 ok,pi,0; @ok st.global.u64 [ptr],pi; @ok add.u64 ptr,ptr,8;
+setp.ne.u64 ok,pj,0; @ok st.global.u64 [ptr],pj; @ok add.u64 ptr,ptr,8;
+setp.ne.u64 ok,z,0; @ok st.global.u64 [ptr],z;
+bra END_MENU;
+DENY:
+atom.global.add.u32 cc,[counts+28],1;
+END_MENU:
+setp.eq.u32 ok,stamp,6; @ok bra INVERT;
+bra AGAIN;
+}
+}
+.visible .entry prepare(
+.param .u64 roots, .param .u64 values, .param .u64 qs, .param .u64 info, .param .u64 hist,
+.param .u64 limit, .param .u32 n,
+.param .u32 stage, .param .u32 offset, .param .u32 width, .param .u32 startq
+){
+.reg .b32 i,j,m,k,sign,pos,root,anchor,t;
+.reg .b64 rr,vals,queries,row,counts,cap,target,x,y,q,off,addr,a,b,u,v,mid,rev,check;
+.reg .pred p,d,ok;
+mov.u32 i,%tid.x; setp.ne.u32 p,i,0; @p ret;
+ld.param.u64 rr,[roots]; ld.param.u64 vals,[values]; ld.param.u64 queries,[qs]; ld.param.u64 row,[info];
+ld.param.u64 counts,[hist]; ld.param.u64 cap,[limit]; ld.param.u32 k,[n];
+ld.global.u64 a,[rr]; ld.global.u64 b,[rr+8]; ld.global.u64 u,[rr+32]; ld.global.u64 v,[rr+40];
+sub.u64 mid,a,u; st.global.u64 [rr+48],mid;
+add.u64 rev,b,u; sub.u64 check,rev,v;
+setp.le.u64 ok,rev,cap; setp.eq.u64 p,a,check; and.pred ok,ok,p;
+mov.u32 i,0;
+OUTSIDE:
+mul.wide.u32 off,i,8; add.u64 addr,vals,off; ld.global.u64 x,[addr];
+setp.ne.u64 p,x,rev; and.pred ok,ok,p;
+add.u32 i,i,1; setp.lt.u32 p,i,k; @p bra OUTSIDE;
+mov.u32 i,0;
+ROOTS:
+mul.wide.u32 off,i,8; add.u64 addr,rr,off; ld.global.u64 x,[addr];
+setp.ne.u64 p,x,rev; and.pred ok,ok,p;
+add.u32 i,i,1; setp.lt.u32 p,i,6; @p bra ROOTS;
+@!ok mov.u64 rev,0;
+st.global.u64 [rr+56],rev;
+selp.u32 t,1,0,ok; st.global.u32 [counts+20],t;
+mov.u32 pos,0; mov.u32 root,0;
+NEXTROOT:
+mul.wide.u32 off,root,8; add.u64 addr,rr,off; ld.global.u64 target,[addr];
+mov.u32 sign,6; mov.u32 anchor,0; mov.u64 q,target;
+bra PUT;
+ANCHOR:
+mul.wide.u32 off,anchor,8; add.u64 addr,vals,off; ld.global.u64 x,[addr];
+setp.eq.u32 p,sign,0; @p sub.u64 q,target,x;
+setp.eq.u32 p,sign,1; @p add.u64 q,target,x;
+setp.eq.u32 p,sign,2; @p sub.u64 q,x,target;
+setp.gt.u64 p,q,cap; @p bra ADV;
+setp.eq.u64 p,q,0; @p bra ADV;
+// A residual already in K is covered by an unanchored one-write join.
+mov.u32 i,0;
+EXISTS:
+mul.wide.u32 off,i,8; add.u64 addr,vals,off; ld.global.u64 y,[addr];
+setp.eq.u64 p,q,y; @p bra ADV;
+add.u32 i,i,1; setp.lt.u32 p,i,k; @p bra EXISTS;
+PUT:
+mul.wide.u32 off,pos,8; add.u64 addr,queries,off; st.global.u64 [addr],q;
+mul.wide.u32 off,pos,16; add.u64 addr,row,off;
+st.global.v4.u32 [addr],{root,anchor,sign,pos}; add.u32 pos,pos,1;
+ADV:
+setp.eq.u32 p,sign,6; @p mov.u32 sign,0; @p bra ANCHOR;
+add.u32 sign,sign,1; setp.lt.u32 p,sign,3; @p bra ANCHOR;
+mov.u32 sign,0; add.u32 anchor,anchor,1; setp.lt.u32 p,anchor,k; @p bra ANCHOR;
+add.u32 root,root,1; setp.lt.u32 p,root,4; @p bra NEXTROOT;
+st.global.u32 [counts+16],pos;
+}
+.visible .entry cross(
+.param .u64 plans, .param .u64 hist, .param .u64 totals, .param .u64 tickets,
+.param .u32 stage, .param .u32 offset, .param .u32 width, .param .u32 startq
+){
+.reg .b32 lane,i,m,side,nc,ns,j,ia,ic,is,ca,cc,cs,cost,x,y,z,num,seq;
+.reg .b64 tab,counts,score,out,addr,off,va,vc,vs,a,b,here,base,prev;
+.reg .pred p,q;
+mov.u32 lane,%ctaid.x; mov.u32 j,%tid.x; mad.lo.u32 lane,lane,128,j;
+ld.param.u32 m,[width]; setp.ge.u32 p,lane,m; @p ret;
+ld.param.u32 i,[offset]; add.u32 i,i,lane;
+ld.param.u32 side,[stage]; ld.param.u64 tab,[plans]; ld.param.u64 counts,[hist];
+ld.param.u64 score,[totals]; ld.param.u64 out,[tickets];
+ld.global.u32 nc,[counts+8]; ld.global.u32 ns,[counts+12];
+div.u32 j,i,ns; rem.u32 is,i,ns; div.u32 ia,j,nc; rem.u32 ic,j,nc;
+mad.lo.u32 ia,side,256,ia;
+add.u32 ic,ic,512; add.u32 is,is,768;
+mul.wide.u32 off,ia,128; add.u64 va,tab,off;
+mul.wide.u32 off,ic,128; add.u64 vc,tab,off;
+mul.wide.u32 off,is,128; add.u64 vs,tab,off;
+ld.global.u32 ca,[va]; ld.global.u32 cc,[vc]; ld.global.u32 cs,[vs];
+mov.u32 cost,ca; mov.u32 seq,0;
+mov.u64 here,vc; mov.u32 num,cc;
+PART:
+mov.u32 x,0;
+ITEM:
+mul.wide.u32 off,x,8; add.u64 addr,here,off; ld.global.u64 a,[addr+24];
+mov.u32 y,0;
+CMPA:
+mul.wide.u32 off,y,8; add.u64 addr,va,off; ld.global.u64 b,[addr+24];
+setp.eq.u64 p,a,b; @p bra CONT;
+add.u32 y,y,1; setp.lt.u32 p,y,ca; @p bra CMPA;
+setp.eq.u32 p,seq,0; @p bra EXTRA;
+mov.u32 y,0;
+CMPC:
+mul.wide.u32 off,y,8; add.u64 addr,vc,off; ld.global.u64 b,[addr+24];
+setp.eq.u64 p,a,b; @p bra CONT;
+add.u32 y,y,1; setp.lt.u32 p,y,cc; @p bra CMPC;
+EXTRA:
+add.u32 cost,cost,1;
+CONT:
+add.u32 x,x,1; setp.lt.u32 p,x,num; @p bra ITEM;
+setp.ne.u32 p,seq,0; @p bra TALLY;
+mov.u32 seq,1; mov.u64 here,vs; mov.u32 num,cs; bra PART;
+TALLY:
+mul.wide.u32 off,cost,4; add.u64 addr,score,off;
+atom.global.add.u32 j,[addr],1; setp.ge.u32 p,j,32; @p ret;
+mad.lo.u32 j,cost,32,j; mul.wide.u32 off,j,16; add.u64 addr,out,off;
+st.global.v4.u32 [addr],{ia,ic,is,cost};
+}
