@@ -1,0 +1,1527 @@
+"""wave38 cpu tw9 sm152: prepare private worker files or verify existing outputs."""
+from __future__ import annotations
+
+import argparse
+import csv
+import glob
+import json
+import subprocess
+import sys
+import time
+from collections import Counter, defaultdict
+from pathlib import Path
+from typing import Any, Dict, List, Set, Tuple
+
+WORKSPACE_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(WORKSPACE_ROOT))
+
+from kaggle_ops.common import (
+    COMPETITION_SLUG, DEFAULT_GENERATED_DIR, enforce_private_kernel_metadata,
+    slugify_title_from_slug,
+)
+from kaggle_ops.cpu_archive import OWNER, dataset, worker
+from kaggle_ops.cpu_archive import stage_bundle as build_staged_dataset
+from kaggle_ops.worker_template import render_worker_script
+from src.verifier import load_puzzles, verify_program
+
+csv.field_size_limit(16 * 1024 * 1024)
+
+BATCH_ID = "wave38_cpu_tw9_sm152"
+DATASET_SLUG = dataset(BATCH_ID)
+DATASET_TITLE = "Santa 2026 Wave38 CPU TW9 SM152"
+
+WORKER_SLUGS: Tuple[str, ...] = (
+    worker(1),
+    worker(2),
+    worker(3),
+    worker(4),
+    worker(5),
+)
+NUM_SHARDS = len(WORKER_SLUGS)
+BASE_SEED = 380152
+SEC_PER_PUZZLE = 240
+ISLANDS_PER_PUZZLE = 4
+THREADS = 4
+CHUNK_SIZE = 4
+
+RUN_DIR = WORKSPACE_ROOT / "runs" / BATCH_ID
+GEN_DIR = DEFAULT_GENERATED_DIR / BATCH_ID
+HEAD_CSV = WORKSPACE_ROOT / "submissions" / "cleanroom_wave8_current.csv"
+PUZZLES_CSV = WORKSPACE_ROOT / "data" / "puzzles.csv"
+META_JSON = WORKSPACE_ROOT / "benchmarks" / "scored_metadata.json"
+
+# Strictly exclude all puzzles already tested in prior multi-parent triwalk_v9 sweeps for Tier 1
+PRIOR_EXCL_CSVS: Tuple[Path, ...] = (
+    WORKSPACE_ROOT / "runs/wave31_cpu_tw9_memetic151/new_head_151.csv",
+    WORKSPACE_ROOT / "runs/wave33_cpu_tw9_memetic80/new_head_80.csv",
+    WORKSPACE_ROOT / "runs/wave34_cpu_tw9_mixed100/new_head_100.csv",
+    WORKSPACE_ROOT / "runs/wave35_cpu_tw9_memetic100/new_head_100.csv",
+    WORKSPACE_ROOT / "runs/wave36_cpu_tw9_sm120/new_head_120.csv",
+    WORKSPACE_ROOT / "runs/wave37_cpu_tw9_sm166/new_head_166.csv",
+)
+WAVE36_ANALYSIS = WORKSPACE_ROOT / "runs/wave36_cpu_tw9_sm120/local_analysis.json"
+WAVE37_ANALYSIS = WORKSPACE_ROOT / "runs/wave37_cpu_tw9_sm166/local_analysis.json"
+WAVE22_STRUCT_INV_DIR = WORKSPACE_ROOT / "runs/wave22_struct_inv_final_harvest"
+
+
+def load_csv_map(path: Path) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    if not path.is_file():
+        return out
+    with path.open("r", encoding="utf-8", newline="") as f:
+        r = csv.reader(f)
+        next(r, None)
+        for row in r:
+            if len(row) >= 2 and row[0].strip():
+                out[row[0].strip()] = row[1].strip()
+    return out
+
+
+def write_csv_map(path: Path, ids: List[str], prog_map: Dict[str, str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["id", "program"])
+        for pid in ids:
+            if pid in prog_map:
+                w.writerow([pid, prog_map[pid]])
+
+
+def replay_intermediate_values(starts: List[int], targets: Set[int], prog_json: str, registers: int) -> Set[int]:
+    regs = [0] * registers
+    for idx, v in enumerate(starts):
+        regs[idx] = v
+    fixed = set(starts) | targets
+    vals: Set[int] = set()
+    for op, i, j, d in json.loads(prog_json):
+        if op == 0 or op == "+":
+            v = regs[i] + regs[j]
+        elif op == 1 or op == "-":
+            v = regs[i] - regs[j]
+        elif op == 2 or op == "*":
+            v = regs[i] * regs[j]
+        elif op == 3 or op == "/":
+            v = regs[i] // regs[j]
+        else:
+            raise ValueError(f"Unsupported op {op}")
+        regs[d] = v
+        if v not in fixed:
+            vals.add(v)
+    return vals
+
+
+def jaccard_sim(a: Set[int], b: Set[int]) -> float:
+    u = a | b
+    if not u:
+        return 1.0
+    return len(a & b) / len(u)
+
+
+def jaccard_dist(a: Set[int], b: Set[int]) -> float:
+    return 1.0 - jaccard_sim(a, b)
+
+
+def run_cli_verifier(csv_path: Path) -> Tuple[bool, Dict[str, Any]]:
+    cp = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "src.verifier",
+            "--submission",
+            str(csv_path),
+            "--puzzles",
+            str(PUZZLES_CSV),
+            "--allow-partial",
+            "--json",
+        ],
+        cwd=str(WORKSPACE_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if cp.returncode != 0:
+        print(f"[FAIL] src.verifier failed on {csv_path.name} (rc={cp.returncode}):\n{cp.stdout}\n{cp.stderr}")
+        return False, {"returncode": cp.returncode, "stdout": cp.stdout, "stderr": cp.stderr}
+    parsed = json.loads(cp.stdout)
+    print(
+        f"[VERIFIED] {csv_path.name}: valid={parsed.get('valid_count')}/{parsed.get('expected_count')} "
+        f"total_score={parsed.get('total_score')} pk48={parsed.get('peak_live_at_cap_count')} errors={parsed.get('error_count')}",
+        flush=True,
+    )
+    return True, parsed
+
+
+def select_three_diverse_donors(
+    pz: Any,
+    head_prog: str,
+    head_len: int,
+    head_vals: Set[int],
+    raw_backups: List[Tuple[str, str]],
+    w22_cands: List[Tuple[str, str]],
+) -> List[Dict[str, Any]]:
+    """Select up to 3 maximally diverse valid historical/cold-basin donors via greedy max-Jaccard-distance:
+      - pool_1: Compact orthogonal backup maximizing Jaccard distance vs Head among tight backups
+                (ops <= head_len + 20, j_head >= 0.45) so Move 11 cone grafting starts within slack;
+                falls back to mild length-penalized max-Jaccard if no compact orthogonal backup exists.
+      - pool_2: Greedy max min-Jaccard-distance vs {Head, pool_1} with mild length penalty
+                (min_j - 0.004 * max(0, ops - head_len)), balancing tight cones with high mutual diversity.
+      - pool_3: Pure farthest-point max min-Jaccard-distance vs {Head, pool_1, pool_2} across both
+                store/backups/ and wave22_struct_inv_final_harvest/ (preferring distinct struct_inv cold
+                basins when within 0.03 of optimal min-Jaccard, then shortest ops).
+    """
+    seen: Set[str] = {head_prog}
+    cands: List[Dict[str, Any]] = []
+    idx_counter = 0
+
+    for bname, pstr in raw_backups:
+        if pstr in seen:
+            continue
+        seen.add(pstr)
+        vr = verify_program(pz, pstr, program_json=pstr, compute_diagnostics=True)
+        if not vr.valid:
+            continue
+        vals = replay_intermediate_values(pz.starting_values, set(pz.targets), pstr, pz.registers)
+        cands.append({
+            "idx": idx_counter,
+            "source": bname,
+            "is_w22": False,
+            "is_w36_w37_overwritten": ("wave36_cpu_tw9_sm120" in bname or "wave37_cpu_tw9_sm166" in bname),
+            "program": pstr,
+            "ops": vr.length,
+            "peak": vr.peak_live_regs,
+            "vals": vals,
+            "j_head": jaccard_dist(head_vals, vals),
+        })
+        idx_counter += 1
+
+    for wname, pstr in w22_cands:
+        if pstr in seen:
+            continue
+        seen.add(pstr)
+        vr = verify_program(pz, pstr, program_json=pstr, compute_diagnostics=True)
+        if not vr.valid:
+            continue
+        vals = replay_intermediate_values(pz.starting_values, set(pz.targets), pstr, pz.registers)
+        cands.append({
+            "idx": idx_counter,
+            "source": wname,
+            "is_w22": True,
+            "is_w36_w37_overwritten": False,
+            "program": pstr,
+            "ops": vr.length,
+            "peak": vr.peak_live_regs,
+            "vals": vals,
+            "j_head": jaccard_dist(head_vals, vals),
+        })
+        idx_counter += 1
+
+    if not cands:
+        return []
+
+    chosen: List[Dict[str, Any]] = []
+    selected_vals: List[Set[int]] = [head_vals]
+    used: Set[int] = set()
+
+    # Pool 1: Compact orthogonal donor from store/backups (or any if needed)
+    backup_only = [c for c in cands if not c["is_w22"]]
+    p1_base = backup_only if backup_only else cands
+    compact_orth = [c for c in p1_base if c["ops"] <= head_len + 20 and c["j_head"] >= 0.45]
+    if compact_orth:
+        best_j = max(c["j_head"] for c in compact_orth)
+        near = [c for c in compact_orth if c["j_head"] >= best_j - 0.05]
+        p1 = min(near, key=lambda c: (c["ops"], -c["j_head"], c["idx"]))
+    else:
+        p1 = max(p1_base, key=lambda c: (c["j_head"] - 0.004 * max(0, c["ops"] - head_len), c["j_head"], -c["ops"]))
+    chosen.append(p1)
+    selected_vals.append(p1["vals"])
+    used.add(p1["idx"])
+
+    # Pool 2: Greedy max min-Jaccard vs {Head, P1} with mild compactness balance
+    rem2 = [c for c in cands if c["idx"] not in used]
+    if rem2:
+        scored2 = [
+            (min(jaccard_dist(c["vals"], sv) for sv in selected_vals), c["j_head"], c)
+            for c in rem2
+        ]
+        p2 = max(
+            scored2,
+            key=lambda x: (x[0] - 0.004 * max(0, x[2]["ops"] - head_len), x[0], x[1], -x[2]["ops"]),
+        )[2]
+        chosen.append(p2)
+        selected_vals.append(p2["vals"])
+        used.add(p2["idx"])
+
+    # Pool 3: Pure farthest-point max min-Jaccard vs {Head, P1, P2} (w22 struct_inv boosted on near-ties)
+    rem3 = [c for c in cands if c["idx"] not in used]
+    if rem3:
+        scored3 = [
+            (min(jaccard_dist(c["vals"], sv) for sv in selected_vals), c["j_head"], c)
+            for c in rem3
+        ]
+        best_min_j = max(x[0] for x in scored3)
+        near3 = [x for x in scored3 if x[0] >= best_min_j - 0.03]
+        p3 = min(
+            near3,
+            key=lambda x: (0 if x[2]["is_w22"] else 1, x[2]["ops"], -x[0], -x[1]),
+        )[2]
+        chosen.append(p3)
+        selected_vals.append(p3["vals"])
+        used.add(p3["idx"])
+
+    return chosen
+
+
+def stage_cohort_and_shards() -> Dict[str, Any]:
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    staged_inputs_dir = RUN_DIR / "staged_inputs"
+    staged_inputs_dir.mkdir(parents=True, exist_ok=True)
+
+    puzzles = load_puzzles(PUZZLES_CSV)
+    head_map = load_csv_map(HEAD_CSV)
+
+    # Verify all 1,000 live Head puzzles (strictly read-only)
+    head_vr: Dict[str, Any] = {}
+    head_total_ops = 0
+    head_pk48_count = 0
+    for pid, prog in sorted(head_map.items()):
+        vr = verify_program(puzzles[pid], prog, program_json=prog, compute_diagnostics=True)
+        if not vr.valid:
+            raise RuntimeError(f"Invalid current head for {pid}: {vr.error}")
+        head_vr[pid] = vr
+        head_total_ops += vr.length
+        if vr.peak_live_regs >= 48:
+            head_pk48_count += 1
+
+    print(
+        f"[stage] Read-only Head CSV: {len(head_map)} puzzles, total_ops={head_total_ops}, pk48={head_pk48_count}",
+        flush=True,
+    )
+
+    raw_meta = json.loads(META_JSON.read_text(encoding="utf-8"))
+    if isinstance(raw_meta, dict) and "puzzles" in raw_meta:
+        pzs = raw_meta["puzzles"]
+        meta_map = {m["id"]: m for m in pzs} if isinstance(pzs, list) else pzs
+    elif isinstance(raw_meta, list):
+        meta_map = {m["id"]: m for m in raw_meta}
+    else:
+        meta_map = raw_meta
+
+    excl_ids: Set[str] = set()
+    for ep in PRIOR_EXCL_CSVS:
+        if ep.is_file():
+            excl_ids.update(load_csv_map(ep).keys())
+        else:
+            print(f"[warn] Prior exclusion CSV missing: {ep}", flush=True)
+    for req_ep in (
+        WORKSPACE_ROOT / "runs/wave35_cpu_tw9_memetic100/new_head_100.csv",
+        WORKSPACE_ROOT / "runs/wave36_cpu_tw9_sm120/new_head_120.csv",
+        WORKSPACE_ROOT / "runs/wave37_cpu_tw9_sm166/new_head_166.csv",
+    ):
+        if not req_ep.is_file():
+            raise FileNotFoundError(f"Missing required exclusion CSV: {req_ep}")
+
+    # Load ALL store/backups/overwritten_*.json chronologically
+    backup_files = [
+        Path(p) for p in sorted(glob.glob(str(WORKSPACE_ROOT / "store/backups/overwritten_*.json")))
+    ]
+    print(f"[stage] Scanning {len(backup_files)} backup files in store/backups/overwritten_*.json...", flush=True)
+    raw_backups_by_pid: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
+    for bf in backup_files:
+        data = json.loads(bf.read_text(encoding="utf-8")).get("programs", {})
+        bname = bf.name
+        for pid, obj in data.items():
+            if pid not in head_map:
+                continue
+            prog = obj["program"]
+            pstr = prog if isinstance(prog, str) else json.dumps(prog, separators=(",", ":"))
+            if pstr != head_map[pid]:
+                raw_backups_by_pid[pid].append((bname, pstr))
+
+    # Load wave22_struct_inv_final_harvest cold basins for extra pool_3 diversity
+    w22_by_pid: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
+    if WAVE22_STRUCT_INV_DIR.is_dir():
+        for wf in sorted(WAVE22_STRUCT_INV_DIR.glob("*.csv")):
+            wname = f"w22:{wf.name}"
+            for pid, pstr in load_csv_map(wf).items():
+                if pid in head_map and pstr != head_map[pid]:
+                    w22_by_pid[pid].append((wname, pstr))
+    print(f"[stage] Indexed wave22 struct_inv basins for {len(w22_by_pid)} puzzles.", flush=True)
+
+    # Load Tier 2 active dropping winners from (wave36) and (wave37)
+    if not WAVE36_ANALYSIS.is_file() or not WAVE37_ANALYSIS.is_file():
+        raise FileNotFoundError("Missing or local_analysis.json!")
+    t165 = json.loads(WAVE36_ANALYSIS.read_text(encoding="utf-8"))
+    t168 = json.loads(WAVE37_ANALYSIS.read_text(encoding="utf-8"))
+    tier2_source_by_pid: Dict[str, str] = {}
+    tier2_prev_delta_by_pid: Dict[str, int] = {}
+    for r in t165.get("per_puzzle", []):
+        if int(r.get("delta_ops", 0)) < 0:
+            tier2_source_by_pid[r["id"]] = "tier2_wave36_w36"
+            tier2_prev_delta_by_pid[r["id"]] = int(r["delta_ops"])
+    for r in t168.get("per_puzzle", []):
+        if int(r.get("delta_ops", 0)) < 0:
+            tier2_source_by_pid[r["id"]] = "tier2_wave37_w37"
+            tier2_prev_delta_by_pid[r["id"]] = int(r["delta_ops"])
+
+    def build_candidate_record(pid: str, tier: str, subtier: str, prev_delta: int = 0) -> Dict[str, Any] | None:
+        hprog = head_map[pid]
+        pz = puzzles[pid]
+        fam = meta_map.get(pid, {}).get("predicted_family", "unknown")
+        max_b = max(t.bit_length() for t in pz.targets)
+        min_b = min(t.bit_length() for t in pz.targets)
+        hlen = head_vr[pid].length
+
+        # Count distinct valid backup programs across store/backups/ + wave22
+        seen_p: Set[str] = {hprog}
+        valid_backup_vals: List[Set[int]] = []
+        n_store_backups = 0
+        for _, pstr in raw_backups_by_pid.get(pid, []):
+            if pstr in seen_p:
+                continue
+            seen_p.add(pstr)
+            vr_b = verify_program(pz, pstr, program_json=pstr, compute_diagnostics=False)
+            if not vr_b.valid:
+                continue
+            n_store_backups += 1
+            valid_backup_vals.append(replay_intermediate_values(pz.starting_values, set(pz.targets), pstr, pz.registers))
+        for _, pstr in w22_by_pid.get(pid, []):
+            if pstr in seen_p:
+                continue
+            seen_p.add(pstr)
+            vr_b = verify_program(pz, pstr, program_json=pstr, compute_diagnostics=False)
+            if not vr_b.valid:
+                continue
+            valid_backup_vals.append(replay_intermediate_values(pz.starting_values, set(pz.targets), pstr, pz.registers))
+
+        n_distinct_backups = len(valid_backup_vals)
+        if n_distinct_backups < 2:
+            return None
+
+        vh = replay_intermediate_values(pz.starting_values, set(pz.targets), hprog, pz.registers)
+        min_j_sim_vs_head = min(jaccard_sim(vh, vb) for vb in valid_backup_vals)
+        max_j_dist_vs_head = 1.0 - min_j_sim_vs_head
+        rank_score = min(n_distinct_backups, 6) * max_j_dist_vs_head * hlen
+
+        return {
+            "id": pid,
+            "tier": tier,
+            "subtier": subtier,
+            "prev_delta_ops": prev_delta,
+            "family": fam,
+            "band": "55-64b" if max_b >= 55 else "36-54b",
+            "max_bits": max_b,
+            "min_bits": min_b,
+            "n_targets": len(pz.targets),
+            "head_ops": hlen,
+            "head_peak": head_vr[pid].peak_live_regs,
+            "n_store_backups": n_store_backups,
+            "n_distinct_backups": n_distinct_backups,
+            "min_jaccard_sim_vs_head": round(min_j_sim_vs_head, 5),
+            "max_jaccard_dist_vs_head": round(max_j_dist_vs_head, 5),
+            "rank_score": round(rank_score, 4),
+        }
+
+    # Tier 1: ALL remaining untouched shared + multiplicative 36-64b with 70 <= head_length < 100 and >= 2 backups
+    tier1_rows: List[Dict[str, Any]] = []
+    for pid in sorted(head_map.keys()):
+        if pid in excl_ids or pid in tier2_source_by_pid:
+            continue
+        fam = meta_map.get(pid, {}).get("predicted_family", "unknown")
+        if fam not in ("shared", "multiplicative"):
+            continue
+        pz = puzzles[pid]
+        max_b = max(t.bit_length() for t in pz.targets)
+        hlen = head_vr[pid].length
+        if not (36 <= max_b <= 64 and 70 <= hlen < 100):
+            continue
+        rec = build_candidate_record(pid, tier="tier1_sub100", subtier="tier1_len70_99", prev_delta=0)
+        if rec is not None:
+            tier1_rows.append(rec)
+
+    # Tier 2: ALL 80 active dropping shared + multiplicative op winners from (36) + (44)
+    tier2_rows: List[Dict[str, Any]] = []
+    for pid in sorted(tier2_source_by_pid.keys()):
+        rec = build_candidate_record(
+            pid,
+            tier="tier2_active_dropping",
+            subtier=tier2_source_by_pid[pid],
+            prev_delta=tier2_prev_delta_by_pid[pid],
+        )
+        if rec is None:
+            raise RuntimeError(f"Tier 2 puzzle {pid} has fewer than 2 valid backups!")
+        tier2_rows.append(rec)
+
+    # Clean deduplication (Tier 1 & Tier 2 are disjoint by construction; double-check!)
+    seen_cohort: Set[str] = set()
+    selected_rows: List[Dict[str, Any]] = []
+    for r in tier1_rows + tier2_rows:
+        if r["id"] not in seen_cohort:
+            seen_cohort.add(r["id"])
+            selected_rows.append(r)
+
+    tier_counts = Counter(r["tier"] for r in selected_rows)
+    subtier_counts = Counter(r["subtier"] for r in selected_rows)
+    fam_counts = Counter(r["family"] for r in selected_rows)
+    band_counts = Counter(r["band"] for r in selected_rows)
+    print(
+        f"[stage] Selected {len(selected_rows)} unique puzzles: "
+        f"tiers={dict(tier_counts)} subtiers={dict(subtier_counts)} "
+        f"families={dict(fam_counts)} bands={dict(band_counts)}",
+        flush=True,
+    )
+
+    # Build 3 maximally diverse verified donor pools (pool_1.csv, pool_2.csv, pool_3.csv)
+    new_map: Dict[str, str] = {}
+    pool1_map: Dict[str, str] = {}
+    pool2_map: Dict[str, str] = {}
+    pool3_map: Dict[str, str] = {}
+    items: List[Dict[str, Any]] = []
+    w22_used_any = 0
+    w22_used_p3 = 0
+    w36_37_bk_used_any = 0
+
+    for row in selected_rows:
+        pid = row["id"]
+        pz = puzzles[pid]
+        hprog = head_map[pid]
+        hlen = head_vr[pid].length
+        vh = replay_intermediate_values(pz.starting_values, set(pz.targets), hprog, pz.registers)
+
+        donors = select_three_diverse_donors(
+            pz=pz,
+            head_prog=hprog,
+            head_len=hlen,
+            head_vals=vh,
+            raw_backups=raw_backups_by_pid.get(pid, []),
+            w22_cands=w22_by_pid.get(pid, []),
+        )
+        if len(donors) < 2:
+            raise RuntimeError(f"Fewer than 2 valid historical backup donors for {pid}!")
+
+        new_map[pid] = hprog
+        pool1_map[pid] = donors[0]["program"]
+        pool2_map[pid] = donors[1]["program"]
+        if len(donors) >= 3:
+            pool3_map[pid] = donors[2]["program"]
+
+        if any(d["is_w22"] for d in donors):
+            w22_used_any += 1
+        if len(donors) >= 3 and donors[2]["is_w22"]:
+            w22_used_p3 += 1
+        if any(d["is_w36_w37_overwritten"] for d in donors):
+            w36_37_bk_used_any += 1
+
+        all_v = [vh] + [d["vals"] for d in donors]
+        pair_js = [
+            jaccard_dist(all_v[a], all_v[b])
+            for a in range(len(all_v))
+            for b in range(a + 1, len(all_v))
+        ]
+
+        item = dict(row)
+        item["n_donors"] = len(donors)
+        item["min_pairwise_jaccard"] = round(min(pair_js), 5) if pair_js else 0.0
+        item["pool1_ops"] = donors[0]["ops"]
+        item["pool1_source"] = donors[0]["source"]
+        item["jaccard_p1_vs_head"] = round(donors[0]["j_head"], 5)
+        item["pool2_ops"] = donors[1]["ops"]
+        item["pool2_source"] = donors[1]["source"]
+        item["jaccard_p2_vs_head"] = round(donors[1]["j_head"], 5)
+        item["pool3_ops"] = donors[2]["ops"] if len(donors) >= 3 else None
+        item["pool3_source"] = donors[2]["source"] if len(donors) >= 3 else None
+        item["pool3_is_w22"] = bool(donors[2]["is_w22"]) if len(donors) >= 3 else False
+        item["uses_w36_w37_overwritten_donor"] = any(d["is_w36_w37_overwritten"] for d in donors)
+        item["jaccard_p3_vs_head"] = round(donors[2]["j_head"], 5) if len(donors) >= 3 else 0.0
+        items.append(item)
+
+    # Sort for balanced round-robin sharding across all 5 CPU workers (balance tier, family, band, head_ops)
+    items.sort(key=lambda x: (x["tier"], x["family"], -(1 if x["band"] == "55-64b" else 0), -x["head_ops"], x["id"]))
+    ordered_ids = [x["id"] for x in items]
+
+    new_head_csv = RUN_DIR / f"new_head_{len(ordered_ids)}.csv"
+    pool1_csv = RUN_DIR / "pool_1.csv"
+    pool2_csv = RUN_DIR / "pool_2.csv"
+    pool3_csv = RUN_DIR / "pool_3.csv"
+    p1_ids = [pid for pid in ordered_ids if pid in pool1_map]
+    p2_ids = [pid for pid in ordered_ids if pid in pool2_map]
+    p3_ids = [pid for pid in ordered_ids if pid in pool3_map]
+    write_csv_map(new_head_csv, ordered_ids, new_map)
+    write_csv_map(pool1_csv, p1_ids, pool1_map)
+    write_csv_map(pool2_csv, p2_ids, pool2_map)
+    write_csv_map(pool3_csv, p3_ids, pool3_map)
+
+    # Verify ALL staged CSVs locally via src.verifier CLI (--allow-partial --json)
+    ok_new, ver_new = run_cli_verifier(new_head_csv)
+    ok_p1, ver_p1 = run_cli_verifier(pool1_csv)
+    ok_p2, ver_p2 = run_cli_verifier(pool2_csv)
+    ok_p3, ver_p3 = run_cli_verifier(pool3_csv) if p3_ids else (True, {})
+    if not (ok_new and ok_p1 and ok_p2 and ok_p3):
+        raise RuntimeError("Staged input CSV verification failed!")
+
+    # Round-robin shard assignment across all 5 CPU workers (31, 31, 30, 30, 30 puzzles/worker)
+    shards: List[List[Dict[str, Any]]] = [[] for _ in range(NUM_SHARDS)]
+    for idx, item in enumerate(items):
+        shards[idx % NUM_SHARDS].append(item)
+
+    shard_records: List[Dict[str, Any]] = []
+    extra_files: List[Tuple[Path, str]] = []
+
+    for si in range(NUM_SHARDS):
+        s_items = shards[si]
+        items_55 = sorted(
+            [x for x in s_items if x["band"] == "55-64b"],
+            key=lambda x: (-x["rank_score"], -x["head_ops"], x["id"]),
+        )
+        items_36 = sorted(
+            [x for x in s_items if x["band"] == "36-54b"],
+            key=lambda x: (-x["rank_score"], -x["head_ops"], x["id"]),
+        )
+        s_ordered = items_55 + items_36
+        s_ids = [x["id"] for x in s_ordered]
+
+        s_new_csv = staged_inputs_dir / f"shard_{si:02d}_new.csv"
+        s_p1_csv = staged_inputs_dir / f"shard_{si:02d}_p1.csv"
+        s_p2_csv = staged_inputs_dir / f"shard_{si:02d}_p2.csv"
+        s_p3_csv = staged_inputs_dir / f"shard_{si:02d}_p3.csv"
+        write_csv_map(s_new_csv, s_ids, new_map)
+        sp1_ids = [pid for pid in s_ids if pid in pool1_map]
+        sp2_ids = [pid for pid in s_ids if pid in pool2_map]
+        sp3_ids = [pid for pid in s_ids if pid in pool3_map]
+        write_csv_map(s_p1_csv, sp1_ids, pool1_map)
+        write_csv_map(s_p2_csv, sp2_ids, pool2_map)
+        write_csv_map(s_p3_csv, sp3_ids, pool3_map)
+
+        extra_files.append((s_new_csv, f"inputs/shard_{si:02d}_new.csv"))
+        extra_files.append((s_p1_csv, f"inputs/shard_{si:02d}_p1.csv"))
+        extra_files.append((s_p2_csv, f"inputs/shard_{si:02d}_p2.csv"))
+        extra_files.append((s_p3_csv, f"inputs/shard_{si:02d}_p3.csv"))
+
+        s_plan = {
+            "shard_index": si,
+            "worker_slug": WORKER_SLUGS[si],
+            "n_puzzles": len(s_ordered),
+            "n_55_64b": len(items_55),
+            "n_36_54b": len(items_36),
+            "tier_counts": dict(Counter(x["tier"] for x in s_ordered)),
+            "family_counts": dict(Counter(x["family"] for x in s_ordered)),
+            "n_pk48": sum(1 for x in s_ordered if x["head_peak"] >= 48),
+            "head_ops_sum": sum(x["head_ops"] for x in s_ordered),
+            "n_p1_donors": len(sp1_ids),
+            "n_p2_donors": len(sp2_ids),
+            "n_p3_donors": len(sp3_ids),
+            "ordered_ids": s_ids,
+            "ids_55_64b": [x["id"] for x in items_55],
+            "ids_36_54b": [x["id"] for x in items_36],
+            "items": s_ordered,
+        }
+        s_plan_path = staged_inputs_dir / f"shard_{si:02d}_plan.json"
+        s_plan_path.write_text(json.dumps(s_plan, indent=2) + "\n", encoding="utf-8")
+        extra_files.append((s_plan_path, f"inputs/shard_{si:02d}_plan.json"))
+        shard_records.append(s_plan)
+
+        est_min = round(len(s_ordered) * SEC_PER_PUZZLE / 60.0, 1)
+        print(
+            f"[shard {si}] {WORKER_SLUGS[si]}: n={len(s_ordered)} (~{est_min}m) "
+            f"(55-64b={len(items_55)}, 36-54b={len(items_36)}, tiers={s_plan['tier_counts']}, "
+            f"fams={s_plan['family_counts']}, pk48={s_plan['n_pk48']}, "
+            f"pools={len(sp1_ids)}/{len(sp2_ids)}/{len(sp3_ids)}, head_ops={s_plan['head_ops_sum']})",
+            flush=True,
+        )
+
+    mean_j_p1 = round(sum(x["jaccard_p1_vs_head"] for x in items) / len(items), 5)
+    mean_j_p2 = round(sum(x["jaccard_p2_vs_head"] for x in items) / len(p2_ids), 5)
+    mean_j_p3 = round(sum(x["jaccard_p3_vs_head"] for x in items if x["pool3_ops"] is not None) / max(1, len(p3_ids)), 5)
+    mean_min_pair_j = round(sum(x["min_pairwise_jaccard"] for x in items) / len(items), 5)
+    mean_p1_over = round(sum(x["pool1_ops"] - x["head_ops"] for x in items) / len(items), 2)
+    mean_p2_over = round(sum(x["pool2_ops"] - x["head_ops"] for x in items) / len(p2_ids), 2)
+    mean_p3_over = round(sum(x["pool3_ops"] - x["head_ops"] for x in items if x["pool3_ops"] is not None) / max(1, len(p3_ids)), 2)
+
+    plan_summary = {
+        "batch_id": BATCH_ID,
+        "head_csv": str(HEAD_CSV),
+        "head_total_ops_1000": head_total_ops,
+        "head_pk48_1000": head_pk48_count,
+        "cohort_size": len(items),
+        "tier_counts": dict(tier_counts),
+        "subtier_counts": dict(subtier_counts),
+        "family_counts": dict(fam_counts),
+        "band_counts": dict(band_counts),
+        "cohort_head_ops": sum(x["head_ops"] for x in items),
+        "cohort_pk48_count": sum(1 for x in items if x["head_peak"] >= 48),
+        "cohort_pk48_ids": [x["id"] for x in items if x["head_peak"] >= 48],
+        "pool1_donors": len(p1_ids),
+        "pool2_donors": len(p2_ids),
+        "pool3_donors": len(p3_ids),
+        "w22_donors_used_any": w22_used_any,
+        "w22_donors_used_pool3": w22_used_p3,
+        "w36_w37_overwritten_donors_used_any": w36_37_bk_used_any,
+        "mean_jaccard_p1_vs_head": mean_j_p1,
+        "mean_jaccard_p2_vs_head": mean_j_p2,
+        "mean_jaccard_p3_vs_head": mean_j_p3,
+        "mean_min_pairwise_jaccard": mean_min_pair_j,
+        "mean_ops_overhead_p1": mean_p1_over,
+        "mean_ops_overhead_p2": mean_p2_over,
+        "mean_ops_overhead_p3": mean_p3_over,
+        "base_seed": BASE_SEED,
+        "sec_per_puzzle": SEC_PER_PUZZLE,
+        "islands_per_puzzle": ISLANDS_PER_PUZZLE,
+        "threads": THREADS,
+        "chunk_size": CHUNK_SIZE,
+        "new_head_verified": ver_new,
+        "pool1_verified": ver_p1,
+        "pool2_verified": ver_p2,
+        "pool3_verified": ver_p3,
+        "shards": shard_records,
+    }
+    (RUN_DIR / "shard_plan.json").write_text(json.dumps(plan_summary, indent=2) + "\n", encoding="utf-8")
+    print(
+        f"[stage] Done: cohort={len(items)} head_ops={plan_summary['cohort_head_ops']} "
+        f"pk48={plan_summary['cohort_pk48_count']}, "
+        f"donors={len(p1_ids)}/{len(p2_ids)}/{len(p3_ids)} "
+        f"(w22_any={w22_used_any}, w22_p3={w22_used_p3}, w36_w37_overwritten={w36_37_bk_used_any}), "
+        f"mean_j=(p1={mean_j_p1:.4f}, p2={mean_j_p2:.4f}, p3={mean_j_p3:.4f}, min_pair={mean_min_pair_j:.4f}), "
+        f"mean_ops_overhead=(+{mean_p1_over:.1f}, +{mean_p2_over:.1f}, +{mean_p3_over:.1f})",
+        flush=True,
+    )
+    return {
+        "plan": plan_summary,
+        "extra_files": extra_files,
+        "items": items,
+    }
+
+
+WORKER_RUNNER_SRC = r'''#!/usr/bin/env python3
+"""Remote Kaggle 4-core CPU worker for Wave 38 Track A (240s/pz triwalk_v9 + 3-Parent Reverse-Memetic
+on 152 shared + multiplicative puzzles: 72 untouched len 70-99 + 80 active dropping from /168).
+
+Runs on private Kaggle 4-core CPU (0.000h GPU):
+  Step 0: Compile cpp/triwalk_v9/triwalk_cli.cpp with:
+          g++ -O3 -std=c++20 -march=native -fopenmp -pthread -Wall -Wextra -Wpedantic -Werror
+  Step 1: Run triwalk_v9 (--threads 4 --islands 4 --seconds-per-puzzle 240 --seed 380152+offset
+          --no-cold-island --soft-reg-cap 52 --init shard_new.csv
+          --pool-csvs shard_p1.csv,shard_p2.csv,shard_p3.csv)
+          in chunks of <=4 puzzles (55-64b first, then 36-54b).
+  Step 2: After EVERY chunk (<=4 puzzles, ~16 min), verify every candidate via src.verifier.verify_program,
+          merge monotonically by (length, peak_live_regs), and write rolling checkpoints to
+          /kaggle/working/shard_XX_best.csv, shard_XX_raw.csv, and shard_XX_memetic_summary.json.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+csv.field_size_limit(16 * 1024 * 1024)
+
+BASE_SEED = 380152
+SEC_PER_PUZZLE = 240
+ISLANDS = 4
+THREADS = 4
+CHUNK_SIZE = 4
+WALL_GUARD_SEC = 12600  # 3.5h soft guard (expected wall: ~2.1h for 31 puzzles)
+
+
+def load_csv_map(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not path.is_file():
+        return out
+    with path.open("r", encoding="utf-8", newline="") as f:
+        r = csv.reader(f)
+        next(r, None)
+        for row in r:
+            if len(row) >= 2 and row[0].strip():
+                out[row[0].strip()] = row[1].strip()
+    return out
+
+
+def write_csv_map(path: Path, ids: list[str], prog_map: dict[str, str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["id", "program"])
+        for pid in ids:
+            if pid in prog_map:
+                w.writerow([pid, prog_map[pid]])
+
+
+def find_puzzles_csv(hint: str | None) -> Path:
+    if hint and Path(hint).is_file():
+        return Path(hint)
+    for c in (
+        Path("/kaggle/input/competitions/santa-2026/puzzles.csv"),
+        Path("/kaggle/input/santa-2026/puzzles.csv"),
+    ):
+        if c.is_file():
+            return c
+    for p in Path("/kaggle/input").rglob("puzzles.csv"):
+        if p.is_file():
+            return p
+    raise FileNotFoundError("Could not locate competition puzzles.csv under /kaggle/input")
+
+
+def run_subproc(cmd: list[str], cwd: Path, env: dict[str, str], timeout_sec: int) -> tuple[int, bool, float, str, str]:
+    t0 = time.perf_counter()
+    timed_out = False
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_sec)
+        rc = proc.returncode
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            stdout, stderr = proc.communicate(timeout=25)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            stdout, stderr = proc.communicate()
+        rc = proc.returncode if proc.returncode is not None else -15
+    return rc, timed_out, round(time.perf_counter() - t0, 2), stdout or "", stderr or ""
+
+
+def harvest_chunk(raw_csv: Path, out_dir: Path, pids: list[str]) -> tuple[dict[str, str], dict | None]:
+    cand = load_csv_map(raw_csv)
+    for pid in pids:
+        jp = out_dir / f"{pid}.json"
+        if jp.is_file():
+            try:
+                obj = json.loads(jp.read_text(encoding="utf-8"))
+                prog = obj.get("program")
+                if isinstance(prog, list) and obj.get("valid", True):
+                    pstr = json.dumps(prog, separators=(",", ":"))
+                    if pid not in cand or len(prog) < len(json.loads(cand[pid])):
+                        cand[pid] = pstr
+            except Exception:
+                pass
+    summary = None
+    sp = out_dir / "summary.json"
+    if sp.is_file():
+        try:
+            summary = json.loads(sp.read_text(encoding="utf-8"))
+        except Exception:
+            summary = None
+    return cand, summary
+
+
+def make_chunks(ids: list[str], sz: int) -> list[list[str]]:
+    return [ids[i : i + sz] for i in range(0, len(ids), sz)]
+
+
+def main() -> int:
+    t_all = time.perf_counter()
+    if len(sys.argv) < 2:
+        print("Usage: wave38_tw9_sm152_worker.py <shard_spec.json>", file=sys.stderr)
+        return 2
+
+    spec = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    shard_idx = int(spec["shard_index"])
+    work_dir = Path(spec["work_dir"]).resolve()
+    output_dir = Path(spec["output_dir"]).resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    sys.path.insert(0, str(work_dir))
+    from src.verifier import load_puzzles, verify_program
+
+    puzzles_csv = find_puzzles_csv(spec.get("puzzles_csv"))
+    puzzles = load_puzzles(puzzles_csv)
+
+    plan = json.loads((work_dir / f"inputs/shard_{shard_idx:02d}_plan.json").read_text(encoding="utf-8"))
+    ordered_ids: list[str] = list(plan["ordered_ids"])
+    ids_55: list[str] = list(plan["ids_55_64b"])
+    ids_36: list[str] = list(plan["ids_36_54b"])
+    item_by_id = {x["id"]: x for x in plan["items"]}
+
+    new_csv = work_dir / f"inputs/shard_{shard_idx:02d}_new.csv"
+    p1_csv = work_dir / f"inputs/shard_{shard_idx:02d}_p1.csv"
+    p2_csv = work_dir / f"inputs/shard_{shard_idx:02d}_p2.csv"
+    p3_csv = work_dir / f"inputs/shard_{shard_idx:02d}_p3.csv"
+    new_map = load_csv_map(new_csv)
+    p1_map = load_csv_map(p1_csv)
+    p2_map = load_csv_map(p2_csv)
+    p3_map = load_csv_map(p3_csv)
+
+    pool_paths = []
+    if p1_map:
+        pool_paths.append(str(p1_csv))
+    if p2_map:
+        pool_paths.append(str(p2_csv))
+    if p3_map:
+        pool_paths.append(str(p3_csv))
+    pool_csvs_arg = ",".join(pool_paths)
+
+    init_vr = {}
+    for pid in ordered_ids:
+        vr = verify_program(puzzles[pid], new_map[pid], program_json=new_map[pid], compute_diagnostics=True)
+        if not vr.valid:
+            raise RuntimeError(f"Invalid init program on {pid}: {vr.error}")
+        init_vr[pid] = vr
+
+    env = os.environ.copy()
+    env["OMP_NUM_THREADS"] = str(THREADS)
+
+    # =========================================================================
+    # Step 0: Remote compilation of cpp/triwalk_v9/triwalk_cli.cpp (0 warnings!)
+    # =========================================================================
+    nproc_rc, _, _, nproc_out, _ = run_subproc(["nproc"], work_dir, env, 30)
+    _, _, _, gxx_out, _ = run_subproc(["g++", "--version"], work_dir, env, 30)
+    v9_bin = work_dir / "cpp/triwalk_v9/triwalk_v9"
+    build_cmd = [
+        "g++", "-O3", "-std=c++20", "-march=native", "-fopenmp", "-pthread",
+        "-I../include", "-I../scheduler",
+        "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+        "-o", str(v9_bin), "triwalk_cli.cpp",
+    ]
+    b_rc, b_to, b_dt, b_out, b_err = run_subproc(build_cmd, work_dir / "cpp/triwalk_v9", env, 300)
+    (output_dir / f"shard_{shard_idx:02d}_build.log").write_text(
+        f"nproc={nproc_out.strip()} (rc={nproc_rc})\n{gxx_out.strip()}\n\n"
+        f"$ {' '.join(build_cmd)}\nrc={b_rc} timed_out={b_to} elapsed={b_dt}s\n{b_out}\n{b_err}\n",
+        encoding="utf-8",
+    )
+    print(f"[Stage 0 s{shard_idx:02d}] nproc={nproc_out.strip()} build triwalk_v9 rc={b_rc} dt={b_dt}s", flush=True)
+    if b_rc != 0 or b_to:
+        print((b_out + "\n" + b_err)[-4000:], flush=True)
+        return 1
+
+    # =========================================================================
+    # Step 1: Chunked deep triwalk_v9 (240s/pz, 4 parallel islands, checkpoints every <=4 puzzles)
+    # =========================================================================
+    chunk_jobs: list[tuple[str, list[str], list[str]]] = []
+    flags_55 = [
+        "--no-cold-island",
+        "--soft-reg-cap", "52",
+        "--no-17d",
+        "--no-17e",
+        "--no-move18",
+        "--no-hub-insert",
+        "--no-internal-lll",
+        "--no-midtree-rr",
+    ]
+    flags_36 = [
+        "--no-cold-island",
+        "--soft-reg-cap", "52",
+        "--no-17d",
+        "--no-move18",
+        "--no-hub-insert",
+        "--no-internal-lll",
+        "--no-midtree-rr",
+    ]
+    for grp in make_chunks(ids_55, CHUNK_SIZE):
+        chunk_jobs.append(("55-64b", grp, flags_55))
+    for grp in make_chunks(ids_36, CHUNK_SIZE):
+        chunk_jobs.append(("36-54b", grp, flags_36))
+
+    best_map: dict[str, str] = {pid: new_map[pid] for pid in ordered_ids}
+    best_vr = {pid: init_vr[pid] for pid in ordered_ids}
+    raw_map: dict[str, str] = {}
+    chunk_records: list[dict] = []
+    agg_stats = {
+        "total_moves": 0,
+        "memetic_offspring": 0,
+        "memetic_accepts": 0,
+        "memetic_improves": 0,
+        "memetic_won": 0,
+        "peak48_decomp_accepts": 0,
+        "soft_reg_accepts": 0,
+        "soft_cap_rescue_tries": 0,
+        "soft_cap_rescued_sched": 0,
+        "soft_cap_rescued_remat": 0,
+        "exact_d2_tries": 0,
+        "exact_d2_accepts": 0,
+        "exact_d2_improves": 0,
+        "exact_d2_improves_17b_rev": 0,
+        "exact_d2_improves_17e": 0,
+        "exact_d2_improves_17f": 0,
+        "cone_improves": 0,
+        "lateral_improves": 0,
+        "hub_improves": 0,
+        "hdrop_improves": 0,
+        "sfactor_improves": 0,
+        "peak_shed_improves": 0,
+        "peak_shed_drops": 0,
+        "rr2_improves": 0,
+        "cross_merge_improves": 0,
+        "rrk_improves": 0,
+        "backbone_rrk_improves": 0,
+        "mitm3_improves": 0,
+        "sweep_improves": 0,
+        "splice_saves": 0,
+    }
+    invalid_blocked = 0
+    regressed_blocked = 0
+    any_error = False
+
+    for ci, (band, c_ids, extra_flags) in enumerate(chunk_jobs):
+        elapsed_now = time.perf_counter() - t_all
+        if elapsed_now > WALL_GUARD_SEC:
+            print(f"[GUARD s{shard_idx:02d}] Elapsed {elapsed_now:.1f}s > {WALL_GUARD_SEC}s before chunk {ci}; stopping cleanly.", flush=True)
+            break
+
+        c_work = work_dir / f"chunk_{ci:02d}_dir"
+        c_work.mkdir(parents=True, exist_ok=True)
+        c_raw = work_dir / f"chunk_{ci:02d}_raw.csv"
+        c_ids_json = work_dir / f"chunk_{ci:02d}_ids.json"
+        c_ids_json.write_text(
+            json.dumps([{"id": pid, "family": item_by_id[pid]["family"]} for pid in c_ids], indent=2) + "\n",
+            encoding="utf-8",
+        )
+        c_seed = BASE_SEED + shard_idx * 10000 + ci * 100
+        c_timeout = int(len(c_ids) * SEC_PER_PUZZLE * 1.45 + 300)
+
+        cmd = [
+            str(v9_bin),
+            "--puzzles", str(puzzles_csv),
+            "--init", str(new_csv),
+            "--pool-csvs", pool_csvs_arg,
+            "--ids", str(c_ids_json),
+            "--seconds-per-puzzle", str(SEC_PER_PUZZLE),
+            "--threads", str(THREADS),
+            "--islands", str(ISLANDS),
+            "--seed", str(c_seed),
+            "--out-dir", str(c_work),
+            "--out-csv", str(c_raw),
+        ] + extra_flags
+
+        print(
+            f"[Chunk {ci+1}/{len(chunk_jobs)} s{shard_idx:02d}] band={band} n={len(c_ids)} "
+            f"ids={c_ids} sec/p={SEC_PER_PUZZLE} islands={ISLANDS} pools={len(pool_paths)} elapsed={elapsed_now:.1f}s",
+            flush=True,
+        )
+        rc, to, dt, out, err = run_subproc(cmd, work_dir, env, timeout_sec=c_timeout)
+        (output_dir / f"shard_{shard_idx:02d}_chunk_{ci:02d}.log").write_text(
+            f"$ {' '.join(cmd)}\nrc={rc} timed_out={to} elapsed={dt}s\n\n=== STDOUT ===\n{out}\n\n=== STDERR ===\n{err}\n",
+            encoding="utf-8",
+        )
+        if rc != 0 or to:
+            any_error = True
+
+        c_cand, c_sum = harvest_chunk(c_raw, c_work, c_ids)
+        if c_sum is not None:
+            (output_dir / f"shard_{shard_idx:02d}_chunk_{ci:02d}_summary.json").write_text(
+                json.dumps(c_sum, indent=2) + "\n", encoding="utf-8",
+            )
+            for k in agg_stats:
+                agg_stats[k] += int(c_sum.get(k, 0) or 0)
+
+        c_ops_saved = 0
+        c_ops_wins = 0
+        c_peak_only_wins = 0
+        for pid in c_ids:
+            if pid not in c_cand:
+                continue
+            pstr = c_cand[pid]
+            raw_map[pid] = pstr
+            cvr = verify_program(puzzles[pid], pstr, program_json=pstr, compute_diagnostics=True)
+            if not cvr.valid:
+                invalid_blocked += 1
+                continue
+            ivr = best_vr[pid]
+            if cvr.length < ivr.length:
+                c_ops_saved += (ivr.length - cvr.length)
+                c_ops_wins += 1
+                best_map[pid] = pstr
+                best_vr[pid] = cvr
+            elif cvr.length == ivr.length and cvr.peak_live_regs < ivr.peak_live_regs:
+                c_peak_only_wins += 1
+                best_map[pid] = pstr
+                best_vr[pid] = cvr
+            elif cvr.length > ivr.length or (cvr.length == ivr.length and cvr.peak_live_regs > ivr.peak_live_regs):
+                regressed_blocked += 1
+
+        chunk_rec = {
+            "chunk_index": ci,
+            "band": band,
+            "ids": c_ids,
+            "rc": rc,
+            "timed_out": to,
+            "elapsed_sec": dt,
+            "recovered": sum(1 for pid in c_ids if pid in c_cand),
+            "ops_wins": c_ops_wins,
+            "ops_saved": c_ops_saved,
+            "peak_only_wins": c_peak_only_wins,
+            "memetic_offspring": int(c_sum.get("memetic_offspring", 0)) if c_sum else 0,
+            "memetic_accepts": int(c_sum.get("memetic_accepts", 0)) if c_sum else 0,
+            "memetic_improves": int(c_sum.get("memetic_improves", 0)) if c_sum else 0,
+            "memetic_won": int(c_sum.get("memetic_won", 0)) if c_sum else 0,
+            "moves_per_sec_per_thread": c_sum.get("moves_per_sec_per_thread") if c_sum else None,
+        }
+        chunk_records.append(chunk_rec)
+
+        # Rolling verified monotone checkpoint after EVERY chunk (<=4 puzzles)
+        write_csv_map(output_dir / f"shard_{shard_idx:02d}_best.csv", ordered_ids, best_map)
+        write_csv_map(output_dir / f"shard_{shard_idx:02d}_raw.csv", [pid for pid in ordered_ids if pid in raw_map], raw_map)
+
+        tot_init_ops = sum(init_vr[pid].length for pid in ordered_ids)
+        tot_best_ops = sum(best_vr[pid].length for pid in ordered_ids)
+        tot_init_pk48 = sum(1 for pid in ordered_ids if init_vr[pid].peak_live_regs >= 48)
+        tot_best_pk48 = sum(1 for pid in ordered_ids if best_vr[pid].peak_live_regs >= 48)
+        summary_obj = {
+            "shard_index": shard_idx,
+            "worker_slug": plan["worker_slug"],
+            "n_puzzles": len(ordered_ids),
+            "completed_chunks": len(chunk_records),
+            "total_chunks": len(chunk_jobs),
+            "completed_puzzles": len(raw_map),
+            "init_ops": tot_init_ops,
+            "best_ops": tot_best_ops,
+            "delta_ops": tot_best_ops - tot_init_ops,
+            "init_pk48": tot_init_pk48,
+            "best_pk48": tot_best_pk48,
+            "invalid_blocked": invalid_blocked,
+            "regressed_blocked": regressed_blocked,
+            "wall_sec": round(time.perf_counter() - t_all, 2),
+            "agg_move_stats": agg_stats,
+            "chunks": chunk_records,
+            "per_puzzle": [
+                {
+                    "id": pid,
+                    "tier": item_by_id[pid]["tier"],
+                    "subtier": item_by_id[pid]["subtier"],
+                    "band": item_by_id[pid]["band"],
+                    "family": item_by_id[pid]["family"],
+                    "init_ops": init_vr[pid].length,
+                    "best_ops": best_vr[pid].length,
+                    "delta_ops": best_vr[pid].length - init_vr[pid].length,
+                    "init_peak": init_vr[pid].peak_live_regs,
+                    "best_peak": best_vr[pid].peak_live_regs,
+                    "completed": pid in raw_map,
+                }
+                for pid in ordered_ids
+            ],
+        }
+        (output_dir / f"shard_{shard_idx:02d}_memetic_summary.json").write_text(
+            json.dumps(summary_obj, indent=2) + "\n", encoding="utf-8",
+        )
+        print(
+            f"[CKPT s{shard_idx:02d} {ci+1}/{len(chunk_jobs)}] rc={rc} dt={dt}s "
+            f"chunk_saved=-{c_ops_saved} (ops_w={c_ops_wins}, pk_w={c_peak_only_wins}) "
+            f"cum_delta={tot_best_ops - tot_init_ops:+d} pk48={tot_init_pk48}->{tot_best_pk48} "
+            f"mem_imp={agg_stats['memetic_improves']}(won={agg_stats['memetic_won']})",
+            flush=True,
+        )
+
+    print(
+        f"[DONE s{shard_idx:02d}] completed={len(raw_map)}/{len(ordered_ids)} "
+        f"delta={sum(best_vr[p].length - init_vr[p].length for p in ordered_ids):+d} "
+        f"wall={round(time.perf_counter() - t_all, 2)}s",
+        flush=True,
+    )
+    return 0 if not any_error else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+
+def package_dataset(username: str, extra_files: List[Tuple[Path, str]]) -> str:
+    runner_path = RUN_DIR / "wave38_tw9_sm152_worker.py"
+    runner_path.write_text(WORKER_RUNNER_SRC, encoding="utf-8")
+    all_extra = list(extra_files) + [(runner_path, "runners/wave38_tw9_sm152_worker.py")]
+
+    staged = build_staged_dataset(
+        slug=DATASET_SLUG,
+        title=DATASET_TITLE,
+        username=username,
+        includes=[
+            "cpp/triwalk_v9",
+            "cpp/include",
+            "cpp/scheduler",
+            "src",
+        ],
+        extra_files=all_extra,
+    )
+    print(f"[dataset] Staged {staged['file_count']} files ({staged['tar_bytes']} bytes)", flush=True)
+    return f"{username}/{DATASET_SLUG}"
+
+
+def render_workers(username: str, dataset_ref: str, plan: Dict[str, Any]) -> Dict[str, Any]:
+    workers = []
+    for ss in plan["shards"]:
+        si = int(ss["shard_index"])
+        slug = ss["worker_slug"]
+        kernel_ref = f"{username}/{slug}"
+        wdir = GEN_DIR / f"shard_{si:02d}"
+        wdir.mkdir(parents=True, exist_ok=True)
+
+        worker_cfg = {
+            "batch_id": BATCH_ID,
+            "shard_index": si,
+            "num_shards": NUM_SHARDS,
+            "split": "scored",
+            "mode": "cpu",
+            "threads": THREADS,
+            "time_budget_sec": 14400,  # 4.0h wrapper timeout (> ~2.1h expected, > 3.5h inner guard)
+            "competition_slug": COMPETITION_SLUG,
+            "dataset_ref": dataset_ref,
+            "puzzle_ids": ss["ordered_ids"],
+            "build_cmd": "true",
+            "run_cmd": "python3 {work_dir}/runners/wave38_tw9_sm152_worker.py {shard_spec}",
+        }
+        (wdir / "worker.py").write_text(render_worker_script(worker_cfg), encoding="utf-8")
+
+        meta_k = {
+            "id": kernel_ref,
+            "title": slugify_title_from_slug(slug),
+            "code_file": "worker.py",
+            "language": "python",
+            "kernel_type": "script",
+            "is_private": True,
+            "enable_gpu": False,
+            "enable_tpu": False,
+            "enable_internet": False,
+            "dataset_sources": [dataset_ref],
+            "competition_sources": [COMPETITION_SLUG],
+            "kernel_sources": [],
+            "model_sources": [],
+        }
+        enforce_private_kernel_metadata(meta_k)
+        (wdir / "kernel-metadata.json").write_text(json.dumps(meta_k, indent=2) + "\n", encoding="utf-8")
+
+        workers.append({
+            "shard_index": si,
+            "worker_slug": slug,
+            "kernel_ref": kernel_ref,
+            "n_puzzles": ss["n_puzzles"],
+            "pulled_dir": str(RUN_DIR / f"shard_{si:02d}"),
+        })
+
+    manifest = {
+        "batch_id": BATCH_ID,
+        "dataset_ref": dataset_ref,
+        "cohort_size": plan["cohort_size"],
+        "workers": workers,
+    }
+    (RUN_DIR / "batch_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return manifest
+
+
+def verify_outputs() -> int:
+    manifest = json.loads((RUN_DIR / "batch_manifest.json").read_text(encoding="utf-8"))
+    plan = json.loads((RUN_DIR / "shard_plan.json").read_text(encoding="utf-8"))
+    puzzles = load_puzzles(PUZZLES_CSV)
+    head_map = load_csv_map(HEAD_CSV)
+    p1_map = load_csv_map(RUN_DIR / "pool_1.csv")
+    p2_map = load_csv_map(RUN_DIR / "pool_2.csv")
+    p3_map = load_csv_map(RUN_DIR / "pool_3.csv")
+
+    item_by_id: Dict[str, Dict[str, Any]] = {}
+    ordered_ids: List[str] = []
+    for ss in plan["shards"]:
+        for it in ss["items"]:
+            item_by_id[it["id"]] = it
+            ordered_ids.append(it["id"])
+    ordered_ids = sorted(ordered_ids)
+
+    merged_best_cand: Dict[str, str] = {}
+    merged_raw_cand: Dict[str, str] = {}
+    shard_summaries: List[Dict[str, Any]] = []
+    agg_moves: Counter = Counter()
+
+    for w in manifest["workers"]:
+        si = int(w["shard_index"])
+        dest = Path(w["pulled_dir"])
+        bmap = load_csv_map(dest / f"shard_{si:02d}_best.csv")
+        rmap = load_csv_map(dest / f"shard_{si:02d}_raw.csv")
+        merged_best_cand.update(bmap)
+        merged_raw_cand.update(rmap)
+        sp = dest / f"shard_{si:02d}_memetic_summary.json"
+        if sp.is_file():
+            sobj = json.loads(sp.read_text(encoding="utf-8"))
+            shard_summaries.append(sobj)
+            for k, v in sobj.get("agg_move_stats", {}).items():
+                agg_moves[k] += int(v or 0)
+
+    # Strict local verification & monotone comparison against latest live Head CSV (READ-ONLY)
+    winners_map: Dict[str, str] = {}
+    full_merged_map: Dict[str, str] = {}
+    rows_analysis: List[Dict[str, Any]] = []
+
+    tot_head_ops = 0
+    tot_after_ops = 0
+    wins_ops_cnt = 0
+    wins_peak_only_cnt = 0
+    ties_cnt = 0
+    missing_cnt = 0
+    invalid_cnt = 0
+
+    head_pk48_ids: List[str] = []
+    after_pk48_ids: List[str] = []
+    pk48_cleared_ids: List[str] = []
+    pk48_introduced_ids: List[str] = []
+
+    def empty_bucket() -> Dict[str, int]:
+        return {
+            "n": 0,
+            "head_ops": 0,
+            "after_ops": 0,
+            "ops_wins": 0,
+            "peak_only_wins": 0,
+            "ops_saved": 0,
+            "head_pk48": 0,
+            "after_pk48": 0,
+        }
+
+    by_tier: Dict[str, Dict[str, int]] = defaultdict(empty_bucket)
+    by_subtier: Dict[str, Dict[str, int]] = defaultdict(empty_bucket)
+    by_band: Dict[str, Dict[str, int]] = defaultdict(empty_bucket)
+    by_family: Dict[str, Dict[str, int]] = defaultdict(empty_bucket)
+    by_tier_fam: Dict[str, Dict[str, int]] = defaultdict(empty_bucket)
+    by_fam_band: Dict[str, Dict[str, int]] = defaultdict(empty_bucket)
+
+    for pid in ordered_ids:
+        pz = puzzles[pid]
+        hprog = head_map[pid]
+        vr_h = verify_program(pz, hprog, program_json=hprog, compute_diagnostics=True)
+        if not vr_h.valid:
+            raise RuntimeError(f"Head invalid on {pid}: {vr_h.error}")
+        tot_head_ops += vr_h.length
+        if vr_h.peak_live_regs >= 48:
+            head_pk48_ids.append(pid)
+
+        meta = item_by_id[pid]
+        tier = meta["tier"]
+        subtier = meta["subtier"]
+        band = meta["band"]
+        fam = meta["family"]
+        tf = f"{tier}__{fam}"
+        fb = f"{fam}_{band}"
+
+        buckets = (
+            (by_tier, tier),
+            (by_subtier, subtier),
+            (by_band, band),
+            (by_family, fam),
+            (by_tier_fam, tf),
+            (by_fam_band, fb),
+        )
+        for bdict, key in buckets:
+            bdict[key]["n"] += 1
+            bdict[key]["head_ops"] += vr_h.length
+            if vr_h.peak_live_regs >= 48:
+                bdict[key]["head_pk48"] += 1
+
+        best_prog = hprog
+        best_vr = vr_h
+        cand_seen = False
+        for csrc in (merged_best_cand, merged_raw_cand):
+            if pid not in csrc:
+                continue
+            cand_seen = True
+            cp = csrc[pid]
+            vr_c = verify_program(pz, cp, program_json=cp, compute_diagnostics=True)
+            if not vr_c.valid:
+                invalid_cnt += 1
+                continue
+            if (vr_c.length, vr_c.peak_live_regs) < (best_vr.length, best_vr.peak_live_regs):
+                best_prog = cp
+                best_vr = vr_c
+
+        if not cand_seen:
+            missing_cnt += 1
+
+        full_merged_map[pid] = best_prog
+        tot_after_ops += best_vr.length
+        for bdict, key in buckets:
+            bdict[key]["after_ops"] += best_vr.length
+            if best_vr.peak_live_regs >= 48:
+                bdict[key]["after_pk48"] += 1
+
+        if best_vr.peak_live_regs >= 48:
+            after_pk48_ids.append(pid)
+
+        if vr_h.peak_live_regs >= 48 and best_vr.peak_live_regs < 48:
+            pk48_cleared_ids.append(pid)
+        elif vr_h.peak_live_regs < 48 and best_vr.peak_live_regs >= 48:
+            pk48_introduced_ids.append(pid)
+
+        delta_ops = best_vr.length - vr_h.length
+        delta_peak = best_vr.peak_live_regs - vr_h.peak_live_regs
+        status = "tie"
+        if delta_ops < 0:
+            wins_ops_cnt += 1
+            winners_map[pid] = best_prog
+            for bdict, key in buckets:
+                bdict[key]["ops_wins"] += 1
+                bdict[key]["ops_saved"] += -delta_ops
+            status = "ops_win"
+        elif delta_ops == 0 and delta_peak < 0:
+            wins_peak_only_cnt += 1
+            winners_map[pid] = best_prog
+            for bdict, key in buckets:
+                bdict[key]["peak_only_wins"] += 1
+            status = "peak_win"
+        else:
+            ties_cnt += 1
+
+        j_vs_head = 0.0
+        j_vs_p1 = meta["jaccard_p1_vs_head"]
+        j_vs_p2 = meta["jaccard_p2_vs_head"]
+        j_vs_p3 = meta["jaccard_p3_vs_head"]
+        if pid in winners_map:
+            vs_w = replay_intermediate_values(pz.starting_values, set(pz.targets), best_prog, pz.registers)
+            vs_h = replay_intermediate_values(pz.starting_values, set(pz.targets), hprog, pz.registers)
+            j_vs_head = round(jaccard_dist(vs_w, vs_h), 5)
+            if pid in p1_map:
+                j_vs_p1 = round(jaccard_dist(vs_w, replay_intermediate_values(pz.starting_values, set(pz.targets), p1_map[pid], pz.registers)), 5)
+            if pid in p2_map:
+                j_vs_p2 = round(jaccard_dist(vs_w, replay_intermediate_values(pz.starting_values, set(pz.targets), p2_map[pid], pz.registers)), 5)
+            if pid in p3_map:
+                j_vs_p3 = round(jaccard_dist(vs_w, replay_intermediate_values(pz.starting_values, set(pz.targets), p3_map[pid], pz.registers)), 5)
+
+        rows_analysis.append({
+            "id": pid,
+            "tier": tier,
+            "subtier": subtier,
+            "prev_delta_ops": meta.get("prev_delta_ops", 0),
+            "band": band,
+            "family": fam,
+            "max_bits": meta["max_bits"],
+            "n_targets": meta["n_targets"],
+            "n_distinct_backups": meta["n_distinct_backups"],
+            "rank_score": meta["rank_score"],
+            "pool3_is_w22": meta.get("pool3_is_w22", False),
+            "uses_w36_w37_overwritten_donor": meta.get("uses_w36_w37_overwritten_donor", False),
+            "head_ops": vr_h.length,
+            "after_ops": best_vr.length,
+            "delta_ops": delta_ops,
+            "head_peak": vr_h.peak_live_regs,
+            "after_peak": best_vr.peak_live_regs,
+            "delta_peak": delta_peak,
+            "status": status,
+            "jaccard_vs_head": j_vs_head,
+            "jaccard_vs_p1": j_vs_p1,
+            "jaccard_vs_p2": j_vs_p2,
+            "jaccard_vs_p3": j_vs_p3,
+        })
+
+    winners_ids = [
+        r["id"]
+        for r in sorted(rows_analysis, key=lambda x: (x["delta_ops"], x["delta_peak"], x["id"]))
+        if r["id"] in winners_map
+    ]
+    winners_csv = RUN_DIR / "winners_tw9_sm152.csv"
+    full_csv = RUN_DIR / f"merged_all{len(ordered_ids)}_verified.csv"
+    write_csv_map(winners_csv, winners_ids, winners_map)
+    write_csv_map(full_csv, ordered_ids, full_merged_map)
+
+    ok_full, ver_full = run_cli_verifier(full_csv)
+    if winners_ids:
+        ok_win, ver_win = run_cli_verifier(winners_csv)
+    else:
+        ok_win, ver_win = True, {"valid_count": 0, "expected_count": 0, "total_score": 0, "error_count": 0}
+
+    if not (ok_full and ok_win):
+        raise RuntimeError("Local CLI verification FAILED on merged/winners CSV!")
+
+    head_total_1000 = sum(len(json.loads(v)) for v in head_map.values())
+    head_pk48_1000 = sum(
+        1 for pid, p in head_map.items()
+        if verify_program(puzzles[pid], p, program_json=p, compute_diagnostics=True).peak_live_regs >= 48
+    )
+    ops_saved_total = tot_head_ops - tot_after_ops
+    projected_head_1000 = head_total_1000 - ops_saved_total
+    projected_pk48_1000 = head_pk48_1000 + (len(after_pk48_ids) - len(head_pk48_ids))
+
+    analysis = {
+        "batch_id": BATCH_ID,
+        "cohort_size": len(ordered_ids),
+        "completed_shards": len(shard_summaries),
+        "missing_puzzles": missing_cnt,
+        "invalid_candidates_blocked": invalid_cnt,
+        "head_total_ops_1000": head_total_1000,
+        "projected_head_ops_1000": projected_head_1000,
+        "head_pk48_1000": head_pk48_1000,
+        "projected_pk48_1000": projected_pk48_1000,
+        "cohort_head_ops": tot_head_ops,
+        "cohort_after_ops": tot_after_ops,
+        "total_ops_saved": ops_saved_total,
+        "wins_ops": wins_ops_cnt,
+        "wins_peak_only": wins_peak_only_cnt,
+        "total_strict_winners": len(winners_ids),
+        "ties": ties_cnt,
+        "head_pk48_count": len(head_pk48_ids),
+        "head_pk48_ids": head_pk48_ids,
+        "after_pk48_count": len(after_pk48_ids),
+        "after_pk48_ids": after_pk48_ids,
+        "pk48_cleared_ids": pk48_cleared_ids,
+        "pk48_introduced_ids": pk48_introduced_ids,
+        "pk48_net_delta": len(after_pk48_ids) - len(head_pk48_ids),
+        "by_tier": dict(by_tier),
+        "by_subtier": dict(by_subtier),
+        "by_band": dict(by_band),
+        "by_family": dict(by_family),
+        "by_tier_fam": dict(by_tier_fam),
+        "by_fam_band": dict(by_fam_band),
+        "agg_move_stats": dict(agg_moves),
+        "shard_wall_secs": {s["worker_slug"]: s.get("wall_sec") for s in shard_summaries},
+        "shard_summaries": [
+            {
+                "shard_index": s["shard_index"],
+                "worker_slug": s["worker_slug"],
+                "n_puzzles": s["n_puzzles"],
+                "completed_puzzles": s["completed_puzzles"],
+                "delta_ops": s["delta_ops"],
+                "init_pk48": s["init_pk48"],
+                "best_pk48": s["best_pk48"],
+                "wall_sec": s["wall_sec"],
+                "memetic_offspring": s.get("agg_move_stats", {}).get("memetic_offspring", 0),
+                "memetic_accepts": s.get("agg_move_stats", {}).get("memetic_accepts", 0),
+                "memetic_improves": s.get("agg_move_stats", {}).get("memetic_improves", 0),
+                "memetic_won": s.get("agg_move_stats", {}).get("memetic_won", 0),
+            }
+            for s in sorted(shard_summaries, key=lambda x: x["shard_index"])
+        ],
+        "winners_csv": str(winners_csv),
+        "winners_cli_verifier": ver_win,
+        "full_cli_verifier": ver_full,
+        "top_ops_wins": sorted([r for r in rows_analysis if r["delta_ops"] < 0], key=lambda x: (x["delta_ops"], x["delta_peak"], x["id"])),
+        "peak_only_wins": [r for r in rows_analysis if r["status"] == "peak_win"],
+        "pk48_rows": [r for r in rows_analysis if r["head_peak"] >= 48 or r["after_peak"] >= 48],
+        "per_puzzle": rows_analysis,
+    }
+    (RUN_DIR / "local_analysis.json").write_text(json.dumps(analysis, indent=2) + "\n", encoding="utf-8")
+
+    print("\n=== WAVE 38 TRACK A LOCAL VERIFICATION SUMMARY ===", flush=True)
+    print(f"Cohort: {len(ordered_ids)} puzzles (missing={missing_cnt}, invalid_blocked={invalid_cnt})", flush=True)
+    print(f"Ops saved: -{ops_saved_total} ({tot_head_ops} -> {tot_after_ops}) | Projected Head: {head_total_1000} -> {projected_head_1000}", flush=True)
+    print(f"Strict winners: {len(winners_ids)} (ops_wins={wins_ops_cnt}, peak_only_wins={wins_peak_only_cnt}, ties={ties_cnt})", flush=True)
+    print(f"pk48 (cohort): {len(head_pk48_ids)} -> {len(after_pk48_ids)} (cleared={pk48_cleared_ids}, introduced={pk48_introduced_ids}) | 1000-Head pk48: {head_pk48_1000} -> {projected_pk48_1000}", flush=True)
+    print(f"By tier: {json.dumps(dict(by_tier))}", flush=True)
+    print(f"By subtier: {json.dumps(dict(by_subtier))}", flush=True)
+    print(f"By family: {json.dumps(dict(by_family))}", flush=True)
+    print(f"By tier_fam: {json.dumps(dict(by_tier_fam))}", flush=True)
+    print(f"By band: {json.dumps(dict(by_band))}", flush=True)
+    print(f"Memetic stats: offspring={agg_moves['memetic_offspring']} accepts={agg_moves['memetic_accepts']} improves={agg_moves['memetic_improves']} won={agg_moves['memetic_won']}", flush=True)
+    print(f"Winners CSV: {winners_csv}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("stage", "verify"))
+    args = parser.parse_args()
+    if args.action == "stage":
+        info = stage_cohort_and_shards()
+        dataset_ref = package_dataset(OWNER, info["extra_files"])
+        render_workers(OWNER, dataset_ref, info["plan"])
+    else:
+        raise SystemExit(verify_outputs())
