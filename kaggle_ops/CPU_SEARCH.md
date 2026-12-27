@@ -8,6 +8,21 @@ The `run_wave*` CPU scripts in this series are **offline staging and verificatio
 - Put previously collected outputs in the shard paths from the batch manifest (`outputs_raw` for dense pool, `outputs_cpu4/shard_NN` for joint basis, `outputs/shard_NN` for the other standalone panels). `verify` reads local outputs only. The radical prototype stages only. Wave 48 requires `postflight.json`, a list of actual server observations keyed by `ref`, including version number, privacy and accelerator/internet flags. Its independent `wave48_panel` checks also expect the frozen reference, current portfolio and matching store.
 - `python kaggle_ops/run_wave49_triwalk_v11.py gate stage` prepares the build and compatibility checks. Place collected outputs under the corresponding `gate/outputs` directory and use `gate verify` before `smoke stage` and `smoke verify`. The named private fixture portfolios and reference digest are intentional. `wave49_panel/launch.py` stages the subsequent paired screen using that gate's verified hashes and the frozen `runs/wave50_cpu_panel/panel.csv` roster. `wave52_joint/launch.py` stages a structural check with a pinned subset of the repository's own lineage parser. Its `audit.py` expects `manifest.json` containing the staged fields plus actual `version`, `server` and `dataset_private` observations. Both audit scripts read local `outputs/` from their own run directory.
 
+## Synthetic checks
+
+On a four-core Linux worker, from the repository root:
+
+```sh
+g++ -O2 -std=c++20 -fopenmp tests/test_cpu_search.cpp -o /tmp/test_cpu_search
+OMP_NUM_THREADS=4 OMP_THREAD_LIMIT=1 /tmp/test_cpu_search
+OMP_NUM_THREADS=4 OMP_THREAD_LIMIT=4 /tmp/test_cpu_search
+python -m unittest tests.test_wave43_pilot
+```
+
+Wave 43 returns `INCOMPLETE` unless every planned shard has a successful worker summary, successful per-ID solver telemetry and a matching verified best CSV. A rolling CSV alone is not evidence of a completed run.
+
+The D3 radix implementation changed. When staging a new v11 gate or dependent build, hash both `d3_table.hpp` and `twoptr_matcher.hpp` from the staged `cpp/d3_twoptr_mitm/` tree. Keep historical manifests with their original sources; do not reuse old checksums for new builds.
+
 ## Historical observations
 
 - Wave 48 checked all 200 returns for 100 matched puzzles and found no strict improvement against the then-current portfolio.

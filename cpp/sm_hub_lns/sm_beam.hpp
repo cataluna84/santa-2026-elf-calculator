@@ -4,6 +4,7 @@
 // for Wave 45B SM-Hub-LNS (zero-GPU, tiny |K| ~ 24-32 register pools).
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <random>
 #include <utility>
@@ -135,8 +136,8 @@ inline bool solve_target(
                 } else if (y > 1ULL && (T % y) == 0ULL && T / y == x) {
                     best.assign(1, OpStep{OP_MUL, x, y, T});
                     best_c = 1;
-                } else if (y > 1ULL && (x % y) == 0ULL && x / y == T) {
-                    best.assign(1, OpStep{OP_DIV, x, y, T});
+                } else if (x > 1ULL && (y % x) == 0ULL && y / x == T) {
+                    best.assign(1, OpStep{OP_DIV, y, x, T});
                     best_c = 1;
                 }
             }
@@ -227,9 +228,8 @@ inline bool solve_target(
 }  // namespace beam_detail
 
 // Multi-target beam: commit shared anchors first, then solve targets cheapest-first,
-// keeping the top-B states ranked by (ops_used + optimistic_remaining). A state is
-// pruned as soon as ops_used + lower_bound(remaining) exceeds the strict-improvement
-// budget. Returns the cheapest complete rebuild if one exists within budget.
+// keeping the top-B states ranked by the sum of their standalone target estimates.
+// Shared intermediates make this sum unsafe for rejecting states on budget.
 inline BeamResult run_multi_target_beam(
     const ExactPoolIndex& idx,
     const std::vector<AlgebraicAnchor>& anchors,
@@ -263,7 +263,15 @@ inline BeamResult run_multi_target_beam(
         int anchors = 0;
     };
 
-    const uint64_t full_mask = (uint64_t{1} << m) - 1ULL;
+    // One operation produces at most one distinct missing target, even with sharing.
+    uint64_t full_mask = 0ULL;
+    for (int i = 0; i < m; ++i) {
+        const auto it = rem_targets.begin() + i;
+        if (std::find(rem_targets.begin(), it, *it) == it) full_mask |= uint64_t{1} << i;
+    }
+    auto over_budget = [budget](const St& s) {
+        return std::popcount(s.rem_mask) > budget - s.ops_used;
+    };
 
     auto drop_free_targets = [&idx, &rem_targets, m](St& s) {
         for (int ti = 0; ti < m; ++ti) {
@@ -275,7 +283,7 @@ inline BeamResult run_multi_target_beam(
         }
     };
 
-    auto lb_sum = [&idx, &rem_targets, m](const St& s) {
+    auto ranking_cost = [&idx, &rem_targets, m](const St& s) {
         int lb = 0;
         for (int ti = 0; ti < m; ++ti) {
             if (((s.rem_mask >> ti) & 1ULL) != 0ULL) {
@@ -290,7 +298,7 @@ inline BeamResult run_multi_target_beam(
         St root{};
         root.rem_mask = full_mask;
         drop_free_targets(root);
-        if (root.ops_used + lb_sum(root) > budget) {
+        if (over_budget(root)) {
             if (stats_out) *stats_out = stats;
             return result;
         }
@@ -311,7 +319,7 @@ inline BeamResult run_multi_target_beam(
             s.extras.erase(std::unique(s.extras.begin(), s.extras.end()), s.extras.end());
             s.rem_mask = full_mask;
             drop_free_targets(s);
-            if (s.ops_used + lb_sum(s) > budget) continue;
+            if (over_budget(s)) continue;
             cur.push_back(std::move(s));
             ++stats.anchors_seeded;
         }
@@ -378,7 +386,7 @@ inline BeamResult run_multi_target_beam(
                 child.ops_used += cost;
                 child.rem_mask &= ~(uint64_t{1} << ti);
                 drop_free_targets(child);
-                if (child.ops_used + lb_sum(child) > budget) continue;
+                if (over_budget(child)) continue;
                 next.push_back(std::move(child));
             }
         }
@@ -403,7 +411,7 @@ inline BeamResult run_multi_target_beam(
         std::vector<std::pair<int, std::size_t>> scored;
         scored.reserve(uniq.size());
         for (std::size_t k = 0U; k < uniq.size(); ++k) {
-            scored.emplace_back(uniq[k].ops_used + lb_sum(uniq[k]), k);
+            scored.emplace_back(uniq[k].ops_used + ranking_cost(uniq[k]), k);
         }
         std::sort(scored.begin(), scored.end());
         const std::size_t keep =

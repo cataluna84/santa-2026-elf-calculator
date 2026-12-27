@@ -790,12 +790,53 @@ def build_pilot16_stage(backend: str) -> Dict[str, Any]:
     return manifest
 
 
+def completed_outputs(backend: str, manifest: dict, puzzles: dict, init_vr: dict) -> dict:
+    plan = json.loads((RUN_DIR / f"pilot16_plan_{backend}.json").read_text(encoding="utf-8"))
+    count = len(CPU4_WORKER_SLUGS) if backend == "cpu4" else 1
+    for doc, key in ((manifest, "kernels"), (plan, "shards")):
+        if (doc["backend"] != backend or doc["batch_id"] != BATCH_ID
+                or sorted(s["shard_index"] for s in doc[key]) != list(range(count))):
+            raise ValueError("Mismatched shard plan or manifest")
+    if Counter(pid for s in plan["shards"] for pid in s["ordered_ids"]) != Counter(PILOT16_IDS):
+        raise ValueError("Plan must cover every pilot ID exactly once")
+
+    results = {}
+    for shard in plan["shards"]:
+        si = shard["shard_index"]
+        ids = shard["ordered_ids"]
+        prefix = f"shard_{si:02d}"
+        folder = RUN_DIR / f"outputs_{backend}" / prefix
+        summary = json.loads((folder / f"{prefix}_summary.json").read_text(encoding="utf-8"))
+        if (not ids or summary["shard_index"] != si or summary["status"] != "ok"
+                or summary["batch_id"] != f"{BATCH_ID}_{backend}"
+                or summary["run"]["returncode"] != 0 or summary["run"]["timed_out"] is not False):
+            raise ValueError(f"{prefix}: worker did not finish successfully")
+
+        # Rolling CSVs include untouched initial rows even after a wall-guard stop.
+        telemetry = json.loads((folder / f"{prefix}_solver_telemetry.json").read_text(encoding="utf-8"))
+        records = telemetry["per_puzzle"]
+        best = load_csv_map(folder / f"{prefix}_best.csv")
+        if (telemetry["backend"] != backend or telemetry["shard_index"] != si
+                or telemetry["completed_puzzles"] != len(ids) or telemetry["total_puzzles"] != len(ids)
+                or Counter(r["id"] for r in records) != Counter(ids) or set(best) != set(ids)):
+            raise ValueError(f"{prefix}: incomplete or mismatched puzzle coverage")
+        for rec in records:
+            pid = rec["id"]
+            if rec["rc"] != 0 or rec["timed_out"] is not False or not isinstance(rec["stats"], dict):
+                raise ValueError(f"{prefix}: unsuccessful solver record for {pid}")
+            text = best[pid]
+            vr = verify_program(puzzles[pid], text, program_json=text, compute_diagnostics=True)
+            if (not vr.valid or vr.peak_live_regs > puzzles[pid].registers
+                    or rec["best_ops"] != vr.length or rec["init_ops"] != init_vr[pid].length):
+                raise ValueError(f"{prefix}: invalid or mismatched checkpoint for {pid}")
+            results[pid] = text, vr, rec
+    return results
+
+
 def verify_outputs(backend: str) -> None:
     mpath = RUN_DIR / f"stage_manifest_{backend}.json"
     if not mpath.is_file():
         raise FileNotFoundError(f"No staged manifest found at {mpath}")
-    m = json.loads(mpath.read_text(encoding="utf-8"))
-
     puzzles = load_puzzles(PUZZLES_CSV)
     init_map = load_csv_map(RUN_DIR / "init_head_16.csv")
     best_map = dict(init_map)
@@ -805,33 +846,23 @@ def verify_outputs(backend: str) -> None:
     }
     init_vr = dict(best_vr)
 
-    raw_dir = RUN_DIR / f"outputs_{backend}"
-    raw_dir.mkdir(parents=True, exist_ok=True)
+    report_path = RUN_DIR / f"pilot16_report_{backend}.json"
+    try:
+        manifest = json.loads(mpath.read_text(encoding="utf-8"))
+        results = completed_outputs(backend, manifest, puzzles, init_vr)
+    except (OSError, ValueError, TypeError, KeyError, csv.Error) as exc:
+        report = {"batch_id": BATCH_ID, "backend": backend, "decision": "INCOMPLETE", "reason": str(exc)}
+        report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        print(f"[REPORT] backend={backend} decision=INCOMPLETE: {exc}", flush=True)
+        return
+
     telemetry_per_puzzle: Dict[str, Dict[str, Any]] = {}
-    for k in m["kernels"]:
-        si = int(k["shard_index"])
-        sdir = raw_dir / f"shard_{si:02d}"
-        sdir.mkdir(parents=True, exist_ok=True)
-        sbest = sdir / f"shard_{si:02d}_best.csv"
-        for pid, pstr in load_csv_map(sbest).items():
-            if pid not in puzzles:
-                continue
-            cvr = verify_program(puzzles[pid], pstr, program_json=pstr, compute_diagnostics=True)
-            if not cvr.valid or cvr.peak_live_regs > puzzles[pid].registers:
-                continue
-            cur = best_vr[pid]
-            if cvr.length < cur.length or (cvr.length == cur.length and cvr.peak_live_regs < cur.peak_live_regs):
-                best_map[pid] = pstr
-                best_vr[pid] = cvr
-        stelem = sdir / f"shard_{si:02d}_solver_telemetry.json"
-        if stelem.is_file():
-            try:
-                tobj = json.loads(stelem.read_text(encoding="utf-8"))
-                for rec in tobj.get("per_puzzle", []):
-                    if isinstance(rec, dict) and rec.get("id"):
-                        telemetry_per_puzzle[str(rec["id"])] = rec
-            except Exception:
-                pass
+    for pid, (pstr, cvr, rec) in results.items():
+        telemetry_per_puzzle[pid] = rec
+        cur = best_vr[pid]
+        if cvr.length < cur.length or (cvr.length == cur.length and cvr.peak_live_regs < cur.peak_live_regs):
+            best_map[pid] = pstr
+            best_vr[pid] = cvr
 
     merged_csv = RUN_DIR / f"pilot16_best_{backend}.csv"
     write_csv_map(merged_csv, list(PILOT16_IDS), best_map)
@@ -921,7 +952,7 @@ def verify_outputs(backend: str) -> None:
         "telemetry_summary": agg_stats,
         "verifier": ver_res,
     }
-    (RUN_DIR / f"pilot16_report_{backend}.json").write_text(
+    report_path.write_text(
         json.dumps(report, indent=2) + "\n", encoding="utf-8"
     )
     print(

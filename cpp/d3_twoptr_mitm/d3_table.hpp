@@ -203,10 +203,11 @@ inline void parallel_radix_sort_d3(
     for (int pass = 0; pass < n_passes; ++pass) {
         const int shift = pass * kRadixBits;
 
+        // Logical chunks must stay identical even if OpenMP shrinks either team.
 #ifdef _OPENMP
-#pragma omp parallel num_threads(T)
-        {
-            const int tid = omp_get_thread_num();
+#pragma omp parallel for num_threads(T) schedule(static)
+#endif
+        for (int tid = 0; tid < T; ++tid) {
             const std::size_t begin = (n * static_cast<std::size_t>(tid)) / static_cast<std::size_t>(T);
             const std::size_t end = (n * static_cast<std::size_t>(tid + 1)) / static_cast<std::size_t>(T);
             std::size_t* my_hist = hist.data() + static_cast<std::size_t>(tid) * kBuckets;
@@ -216,18 +217,8 @@ inline void parallel_radix_sort_d3(
                 ++my_hist[b];
             }
         }
-#else
-        {
-            std::size_t* my_hist = hist.data();
-            std::fill(my_hist, my_hist + kBuckets, 0U);
-            for (std::size_t i = 0; i < n; ++i) {
-                const std::size_t b = static_cast<std::size_t>((src[i].val >> shift) & kMask);
-                ++my_hist[b];
-            }
-        }
-#endif
 
-        // Exclusive prefix sums across buckets, then threads within each bucket
+        // Exclusive prefix sums across buckets, then chunks within each bucket
         std::size_t running = 0;
         for (std::size_t b = 0; b < kBuckets; ++b) {
             for (int tid = 0; tid < T; ++tid) {
@@ -238,9 +229,9 @@ inline void parallel_radix_sort_d3(
         }
 
 #ifdef _OPENMP
-#pragma omp parallel num_threads(T)
-        {
-            const int tid = omp_get_thread_num();
+#pragma omp parallel for num_threads(T) schedule(static)
+#endif
+        for (int tid = 0; tid < T; ++tid) {
             const std::size_t begin = (n * static_cast<std::size_t>(tid)) / static_cast<std::size_t>(T);
             const std::size_t end = (n * static_cast<std::size_t>(tid + 1)) / static_cast<std::size_t>(T);
             std::size_t* my_off = offsets.data() + static_cast<std::size_t>(tid) * kBuckets;
@@ -250,16 +241,6 @@ inline void parallel_radix_sort_d3(
                 dst[my_off[b]++] = e;
             }
         }
-#else
-        {
-            std::size_t* my_off = offsets.data();
-            for (std::size_t i = 0; i < n; ++i) {
-                const D3RawEntry e = src[i];
-                const std::size_t b = static_cast<std::size_t>((e.val >> shift) & kMask);
-                dst[my_off[b]++] = e;
-            }
-        }
-#endif
 
         std::swap(src, dst);
     }
