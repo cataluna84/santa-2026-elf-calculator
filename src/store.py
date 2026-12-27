@@ -1,13 +1,14 @@
-"""Atomic clean-room best-program store and verified submission exporter.
+"""Atomic best-program store with source tracking and verified submission export.
 
 Directory layout (under --store-dir, default `store/`):
-  store/best/<puzzle_id>.json     - Verified best clean-room program per puzzle
+  store/best/<puzzle_id>.json     - Verified best program per puzzle with provenance
   store/provenance.jsonl          - Append-only audit log of every accepted update
   store/backups/                  - Timestamped backups of overwritten programs & snapshots
   store/.store.lock               - Advisory file lock for safe concurrent ingestion
 
 Policies enforced strictly:
-  1. CLEAN-ROOM ONLY: Rejects ingestion tagged as external or sample_submission.
+  1. Clean-room by default. A `public:` solver name explicitly identifies a public
+     source. Sample and scraped inputs are forbidden under either policy.
   2. VERIFY BEFORE WRITE: Every candidate MUST pass src.verifier.verify_program().
   3. STRICT IMPROVEMENT: Updates only if strictly shorter (`new_len < old_len`), or
      on equal length if strictly lower peak live registers (`new_peak < old_peak`).
@@ -42,6 +43,11 @@ from src.verifier import (
 )
 
 FORBIDDEN_SOURCE_TOKENS = ("sample_submission", "external", "kaggle_public", "scraped")
+PUBLIC_SOLVER_PREFIX = "public:"
+
+
+def _is_public_source(solver: str) -> bool:
+    return solver.startswith(PUBLIC_SOLVER_PREFIX)
 
 
 def _utc_now_iso() -> str:
@@ -116,7 +122,7 @@ class BatchIngestSummary:
 
 
 class BestProgramStore:
-    """Atomic clean-room best-program store backed by per-puzzle JSON files."""
+    """Atomic best-program store backed by per-puzzle JSON files."""
 
     def __init__(
         self,
@@ -162,7 +168,10 @@ class BestProgramStore:
 
     def _validate_clean_room_source(self, solver: str, run_id: str, notes: str) -> None:
         combined = f"{solver} {run_id} {notes}".lower()
-        for tok in FORBIDDEN_SOURCE_TOKENS:
+        tokens = FORBIDDEN_SOURCE_TOKENS
+        if _is_public_source(solver):
+            tokens = ("sample_submission", "scraped")
+        for tok in tokens:
             if tok in combined:
                 raise ValueError(
                     f"Clean-room policy violation: forbidden token {tok!r} in metadata "
@@ -231,7 +240,8 @@ class BestProgramStore:
             "solver": solver,
             "run_id": run_id,
             "notes": notes,
-            "clean_room": True,
+            "clean_room": not _is_public_source(solver),
+            "public_source": _is_public_source(solver),
             "updated_at": timestamp,
             "program_sha256": _program_sha256(canonical),
         }
@@ -570,7 +580,7 @@ def load_candidates_from_path(path: str | Path) -> dict[str, Any]:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Atomic clean-room best-program store for Santa 2026."
+        description="Atomic best-program store for Santa 2026."
     )
     parser.add_argument("--store-dir", default="store")
     parser.add_argument("--puzzles", default="data/puzzles.csv")

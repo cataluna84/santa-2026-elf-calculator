@@ -41,6 +41,29 @@ class TestStoreAndEval(unittest.TestCase):
         store_dir = td / "store"
         return puz_csv, prac_csv, store_dir
 
+    def test_public_source_requires_explicit_tag_and_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            puzzles, practice, folder = self._make_mini_env(Path(td))
+            store = BestProgramStore(store_dir=folder, puzzles_csv=puzzles, practice_csv=practice)
+            pid = "scored_0001"
+            steps = [["+", 0, 1, 2], ["+", 2, 2, 3]]
+            for solver, notes in (
+                ("external", ""),
+                ("own", "kaggle_public"),
+                ("public:example", "sample_submission"),
+                ("public:example", "scraped"),
+            ):
+                with self.assertRaises(ValueError):
+                    store.ingest_one(pid, steps, solver=solver, notes=notes)
+            tag = "public:example"
+            self.assertFalse(store.ingest_one(pid, steps[:1], solver=tag).accepted)
+            self.assertIsNone(store.get(pid))
+            self.assertTrue(store.ingest_one(pid, steps, solver=tag, notes="external").accepted)
+            self.assertTrue(store.get(pid)["public_source"])
+            self.assertFalse(store.get(pid)["clean_room"])
+            self.assertFalse(store.ingest_one(pid, steps, solver="own").accepted)
+            self.assertEqual(store.get(pid)["solver"], tag)
+
     def test_store_strict_improvement_tiebreak_backup_and_roundtrip_export(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
@@ -61,6 +84,8 @@ class TestStoreAndEval(unittest.TestCase):
             out1 = store.ingest_one("scored_0001", prog3, solver="solver_a")
             self.assertTrue(out1.accepted)
             self.assertEqual(out1.new_length, 3)
+            self.assertTrue(store.get("scored_0001")["clean_room"])
+            self.assertFalse(store.get("scored_0001")["public_source"])
 
             # 3. Worse 4-op candidate rejected
             prog4 = [["+", 0, 1, 2], ["+", 0, 0, 3], ["+", 0, 0, 4], ["+", 2, 2, 5]]
