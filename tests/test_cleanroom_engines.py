@@ -48,6 +48,7 @@ class TestCleanroomEngines(unittest.TestCase):
     def setUpClass(cls):
         for name in ("relwalk", "pebble_sched", "early_hub_tail_lns"):
             subprocess.run(["make", "-C", str(CPP / name), name], check=True, capture_output=True)
+        subprocess.run(["make", "-C", str(CPP / "pebble_sched"), "pebble_sched_asan"], check=True, capture_output=True)
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -95,8 +96,8 @@ class TestCleanroomEngines(unittest.TestCase):
                     "--ids", PID, "--arm", "mix", "--seconds", 4, "--out-jsonl", self.dir / "log.jsonl", "--out-csv", out)
         self.check_shorter(json.loads(pebble_jobs.load_programs(out)[PID]), len(self.head))
 
-    def run_pebble(self, job):
-        self.run_ok(CPP / "pebble_sched/pebble_sched", 4, 1, 1, self.dir, job)
+    def run_pebble(self, job, binary="pebble_sched", seed=1):
+        self.run_ok(CPP / "pebble_sched" / binary, 4, 1, seed, self.dir, job)
         pid, program = pebble_jobs.read_out(self.dir / f"{PID}.out")
         self.assertEqual(pid, PID)
         return program
@@ -133,6 +134,41 @@ class TestCleanroomEngines(unittest.TestCase):
         fitted = self.run_pebble(job)
         self.puzzle = type(self.puzzle)(PID, starting_values=tuple(starts), targets=tuple(targets), value_limit=10**15)
         self.check_shorter(fitted, have)
+
+    def toy(self, starts, targets):
+        """Same puzzle as a CSV-style row and as the verifier's type."""
+        self.puzzle = type(self.puzzle)(PID, starting_values=tuple(starts), targets=tuple(targets), value_limit=10**15)
+        return {"id": PID, "starting_values": json.dumps(starts), "targets": json.dumps(targets),
+                "value_limit": 10**15, "registers": 48}
+
+    def test_wide_program_keeps_registers_of_repeated_starts(self):
+        row = self.toy([3, 3, 7], [10, 11])
+        wide = self.dir / "repeated.wide.txt"
+        wide.write_text(f"{PID}\n3 49 5\n1 0 0;10 7 3;11 10 1;\n")
+        _, program, _ = pebble_jobs.read_wide(wide, {PID: row})
+        res = verify_program(self.puzzle, program)
+        self.assertTrue(res.valid, res.error)
+
+    def test_pebble_accepts_more_than_256_live_values(self):
+        # All odd numbers 5, 7, ..., then their running sum: each stays live until it is added.
+        # A few sums repeat an earlier value, so 300 numbers leave a margin above 256.
+        count = 300
+        program = [["+", 0, 1, 2]] + [["+", k + 1, 0, k + 2] for k in range(1, count)]
+        total, values = 5, [5 + 2 * k for k in range(count)]
+        acc = 2
+        for k in range(1, count):
+            program.append(["+", acc, k + 2, count + 1 + k])
+            acc, total = count + 1 + k, total + values[k]
+        job = self.dir / "live.job"
+        pebble_jobs.write_job(job, self.toy([2, 3], [total]), program, len(program) + 1)
+        self.check_shorter(self.run_pebble(job, "pebble_sched_asan"), len(program) + 1)
+
+    def test_pebble_returns_empty_program_when_targets_are_starts(self):
+        job = self.dir / "empty.job"
+        pebble_jobs.write_job(job, self.toy([3, 7], [3, 7]), [["+", 0, 1, 2], ["+", 0, 1, 2]])
+        for seed in (1, 2, 3):
+            with self.subTest(seed=seed):
+                self.assertEqual(self.run_pebble(job, "pebble_sched_asan", seed), [])
 
 
 if __name__ == "__main__":

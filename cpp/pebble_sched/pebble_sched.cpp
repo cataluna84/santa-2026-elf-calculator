@@ -31,6 +31,7 @@ struct Ins { char op; int i, j, d; };
 struct Job { int head = 0; std::string id; u64 L = 0; int R = 48; std::vector<u64> st, tg; std::vector<Ins> prog; };
 struct It { int16_t v, a, b; };
 constexpr int MAXM = 640;
+constexpr int MAXV = 1024;
 
 static bool readJob(const std::string& path, Job& J) {
   std::ifstream f(path);
@@ -96,17 +97,17 @@ struct Search {
   It s[MAXM], c[MAXM], best[MAXM];
   int m = 0, bestm = 0, cm = 0;
   int16_t lv[MAXM], clv[MAXM];
-  uint8_t live[1024]{}, seen[1024]{};
+  uint8_t live[MAXV]{}, seen[MAXV]{};
   std::vector<u64> val; std::vector<uint8_t> isS, isT;
   std::vector<std::vector<std::pair<int16_t, int16_t>>> rec;
   std::unordered_map<u64, int> id;
   bool fresh = false; It fy{}, fu{}; bool rotate = true; long rot = 0;
-  double w[256];
+  double w[MAXV + 1];
   int cap = 0; double lenPen = 3; bool hardCap = false;
   Search(const Model& mo, u64 seed) : M(mo), rng{seed}, R(mo.J.R), n((int)mo.val.size()), val(mo.val), isS(mo.isS), isT(mo.isT), rec(mo.rec) {
-    val.resize(1024); isS.resize(1024); isT.resize(1024); rec.resize(1024);
+    val.resize(MAXV); isS.resize(MAXV); isT.resize(MAXV); rec.resize(MAXV);
     for (int i = 0; i < n; ++i) id[val[i]] = i;
-    for (int l = 0; l < 256; ++l) w[l] = l <= R ? 0.02 * std::max(0, l - (R - 4)) : 0.08 + 1.0 * (l - R) + 0.15 * (l - R) * (l - R);
+    for (int l = 0; l <= MAXV; ++l) w[l] = l <= R ? 0.02 * std::max(0, l - (R - 4)) : 0.08 + 1.0 * (l - R) + 0.15 * (l - R) * (l - R);
   }
   // Drop values no longer in the sequence and list every recipe among the rest.
   void rebuild() {
@@ -238,7 +239,7 @@ struct Search {
   }
   bool dropDup() {
     int pick = -1, k = 0;
-    static thread_local int cv[1024], rd[1024];
+    static thread_local int cv[MAXV], rd[MAXV];
     std::memset(cv, 0, sizeof(int) * n);
     std::memset(rd, 0, sizeof(int) * n);
     for (int t = 0; t < cm; ++t) { ++cv[c[t].v]; ++rd[c[t].a]; ++rd[c[t].b]; }
@@ -380,7 +381,14 @@ int main(int argc, char** argv) {
     long its = 0; int rounds = 0; double tbest = 0; double leg = secs / 6;
     int over = 0;
     int minover = 1 << 30;
-    while (now() < hard && have > 1) {
+    auto save = [&](const std::vector<Ins>& p) {
+      have = (int)p.size(); tbest = now() - t0;
+      std::ofstream f(outd + "/" + J.id + ".out");
+      f << J.id << "\n"; for (auto& q : p) f << q.op << ' ' << q.i << ' ' << q.j << ' ' << q.d << ';'; f << "\n";
+    };
+    // Every target is a starting value; the search moves need at least one instruction.
+    if (S->m == 0 && have > 0) save({});
+    while (S->m > 0 && now() < hard && have > 1) {
       S->cap = have - 1;
       // Hard cap while a recomputation can be dropped; otherwise carry one extra op at a price.
       S->hardCap = false;
@@ -398,9 +406,8 @@ int main(int argc, char** argv) {
       S->clean(S->s, S->m);
       std::vector<Ins> p;
       if (!S->emit(p) || !check(J, p) || (int)p.size() >= have) { std::fprintf(stderr, "%s emit/check failed m=%d\n", J.id.c_str(), S->m); break; }
-      have = (int)p.size(); tbest = now() - t0; minover = 1 << 30;
-      std::ofstream f(outd + "/" + J.id + ".out");
-      f << J.id << "\n"; for (auto& q : p) f << q.op << ' ' << q.i << ' ' << q.j << ' ' << q.d << ';'; f << "\n";
+      save(p);
+      minover = 1 << 30;
     }
     std::lock_guard<std::mutex> g(mu);
     std::printf("{\"id\":\"%s\",\"head\":%d,\"distinct\":%d,\"best\":%d,\"recipes\":%zu,\"tbest\":%.1f,\"rounds\":%d,\"mits\":%.1f,\"minover\":%d,\"rot\":%ld,\"wall\":%.1f}\n", J.id.c_str(), J.head, M.distinct, have, nrec, tbest, rounds, its / 1e6, minover, S->rot, now() - t0);

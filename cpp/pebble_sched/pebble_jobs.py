@@ -11,6 +11,7 @@ from __future__ import annotations
 import csv
 import json
 import sys
+from itertools import count
 from pathlib import Path
 
 OPS = "+-*/"
@@ -57,17 +58,26 @@ def read_out(path):
 def read_wide(path, puzzles):
     """Return (id, program with one register per value, length of the best program that fits)."""
     pid, sizes, body = Path(path).read_text(encoding="utf-8").splitlines()[:3]
+    starts = [int(v) for v in json.loads(puzzles[pid]["starting_values"])]
     reg, program = {}, []
-    for v in json.loads(puzzles[pid]["starting_values"]):
-        reg.setdefault(int(v), len(reg))
+    for i, v in enumerate(starts):
+        reg.setdefault(v, i)
+    # A repeated start still occupies its own register, so count registers rather than values.
+    free = count(len(starts))
+
+    def dest(v):
+        if v not in reg:
+            reg[v] = next(free)
+        return reg[v]
+
     for item in filter(None, body.split(";")):
         v, a, b = map(int, item.split())
         if a == b == 0:  # relwalk writes "1 0 0" for 1 = x / x, where any x works
-            program.append(["/", 0, 0, reg.setdefault(v, len(reg))])
+            program.append(["/", 0, 0, dest(v)])
             continue
         x, y = max(a, b), min(a, b)
         op = "+" if x + y == v else "-" if x - y == v else "*" if x * y == v else "/"
-        program.append([op, reg[x], reg[y], reg.setdefault(v, len(reg))])
+        program.append([op, reg[x], reg[y], dest(v)])
     return pid, program, int(sizes.split()[2])
 
 
