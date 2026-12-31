@@ -26,20 +26,22 @@ Built with **C++20**, **CUDA (`sm_75`)**, **Python (OR-Tools CP-SAT, NumPy, SciP
 | Waves 19–21 (`Bilinear-MITM v4/v5` + `Triwalk v9` + `MinPeakSched`) | 138,983 | 5.166 | 0.0933× | — | 8 GiB `D2/D3` blocked Bloom GPU `BM v4/v5-Lean`, `Triwalk v9` soft-cap rescue, `pk48` 53→11 (`138,983` live ref `60202815`) |
 | Wave 22 (`StructInv` Exact Generator-Inversion + Cold-Basin Harvest) | 138,675 | 5.155 | 0.0930× | — | Zero-GPU disjoint structural basins + `Triwalk v9` (`-308` ops across 105 puzzles; live Kaggle LB ref `60216021`) |
 | Wave 23 (`Beam-MITM GPU` Multi-Step Backward Peel + Full-`D2` Stream) | 138,669 | 5.155 | 0.0930× | — | Zero-truncation `D2` Bloom, 6-op backward peel beam, 100% `D2` streaming & 2-target `pair_ripout` (`-6` ops on 60b pilot) |
-| Waves 24–28 (`StampPool-GPU`, `Struct-Decompose-v2`, `Hcub-SLP`, `Lab Constructive/Algebraic`, `TrunkSA v2/v3`) | **138,648** | **5.154** | **0.0930×** | — | Disjoint cold `Chokudai Beam + TrunkSA` breakthrough on `<=25b` (`-12` ops), `Hcub-SLP` (`-5`, `pk48` 14→13), verified live on Kaggle LB ref `60276428` |
+| Waves 24–28 (`StampPool-GPU`, `Struct-Decompose-v2`, `Hcub-SLP`, `Lab Constructive/Algebraic`, `TrunkSA v2/v3`) | 138,648 | 5.154 | 0.0930× | — | Disjoint cold `Chokudai Beam + TrunkSA` breakthrough on `<=25b` (`-12` ops), `Hcub-SLP` (`-5`, `pk48` 14→13), verified live on Kaggle LB ref `60276428` |
+| Later clean-room waves (start of the next stage) | 135,665 | 5.043 | 0.0910× | — | Local verifier only |
+| `Relwalk` + `Pebble-Sched` + `Early-Hub LNS` | **134,492** | **4.999** | **0.0902×** | — | Always-valid local search (`-1,006`) and scheduling with recomputation (`-153`); local verifier only, not submitted ([report](docs/reports/cleanroom_relwalk_pebble_134492.md)) |
 
-**Total Reduction:** **`-1,351,731` ops (`-90.7%`)** vs official sample baseline, **`-38,441` ops (`-21.7%`)** vs Clean-Room Baseline #1, **`-18,309` ops** vs Wave 3 live submission (`138,648` verified live on Kaggle LB, ref `60276428`).
+**Total Reduction:** **`-1,355,887` ops (`-91.0%`)** vs official sample baseline and **`-42,597` ops (`-24.1%`)** vs Clean-Room Baseline #1. The `134,492` clean-room set passed `src/verifier.py` locally and was not submitted. The earlier clean-room submission scored `138,648` (ref `60276428`). A separate submission from a public notebook scored `123,525` on Kaggle. It is not part of the clean-room results.
 
-### Per-Family Breakdown at Clean-Room Head (`138,648` ops)
+### Per-Family Breakdown at Clean-Room Head (`134,492` ops)
 
-| Puzzle Family | Puzzles | Targets | Total Ops | Ops / Target | Peak-48 Count | Primary Solvers |
+| Puzzle Family | Puzzles | Targets | Total Ops | Ops / Target | Peak-48 Count | Latest Improving Solvers |
 |---|---:|---:|---:|---:|---:|---|
 | `tiny` | 16 | 45 | 57 | 1.267 | 0 | Exact BFS / `Constructor` |
-| `multiplicative` | 229 | 6,058 | 20,834 | 3.439 | 0 | `StructInv` + `StructSolver v3–v6` + `Lab Constructive` + `Triwalk v9` |
-| `shared` | 281 | 7,585 | 27,969 | 3.687 | 0 | `StructInv` + `StructSolver v3–v6` + `Lab Constructive` + `Triwalk v9` |
-| `mixed` | 232 | 6,405 | 40,297 | 6.292 | 3 | `Bilinear-MITM v4/v5` + `Hcub-SLP` + `Beam-MITM GPU` + `Triwalk v9` |
-| `independent` | 242 | 6,809 | 49,491 | 7.269 | 10 | `Bilinear-MITM v4/v5` + `Hcub-SLP` + `Lab Constructive` + `Triwalk v9` |
-| **Total (`scored`)** | **1,000** | **26,902** | **138,648** | **5.154** | **13** | **All 1,000/1,000 strictly valid (`max_len=309/4096`, `max_bytes=4,431`)** |
+| `multiplicative` | 229 | 6,058 | 20,225 | 3.339 | 0 | `Relwalk` |
+| `shared` | 281 | 7,585 | 27,460 | 3.620 | 0 | `Relwalk` |
+| `mixed` | 232 | 6,405 | 38,396 | 5.995 | 11 | `Relwalk` |
+| `independent` | 242 | 6,809 | 48,354 | 7.101 | 60 | `Pebble-Sched` |
+| **Total (`scored`)** | **1,000** | **26,902** | **134,492** | **4.999** | **71** | **All 1,000/1,000 strictly valid (`max_len=301/4096`)** |
 
 ---
 
@@ -87,6 +89,9 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete technical deep
 | **Candidate Check** | `src/gate_eval.py` | Python | Rejects invalid programs, regressions, changes that save nothing, and missing or false lineage records |
 | **StructInv (Exact Generator-Inversion)** | `cpp/struct_inv/` | C++20 / OpenMP | First-principles latent atom + binary/NAF-prefix chain + target-Steiner compiler (`shared`), smooth-factor vector-chain + exact-div (`mult`), and bounded-slack `Warm-Hub-Inject` (`-308` ops at `0.0h` GPU) |
 | **Triwalk v9 / v10 & MinPeakSched** | `cpp/triwalk_v9/`, `cpp/triwalk_v10/`, `cpp/min_peak_sched/` | C++20 / OpenMP | Soft-cap register rescue (`Triwalk v9`), pair collapse (`v10`), and standalone multi-heuristic minimum-peak register scheduler (`MinPeakSched`, cutting `pk48` from `53 -> 11`) |
+| **Relwalk** | `cpp/relwalk/` | C++20 / OpenMP | Local search over the set of computed values that keeps a valid program at every step, with grow-and-shrink heat cycles (`-1,006` ops, [report](docs/reports/cleanroom_relwalk_pebble_134492.md)) |
+| **Pebble-Sched** | `cpp/pebble_sched/` | C++20 / OpenMP | 48-register scheduler that anneals instruction order, recipes and recomputation together (`-153` ops, [report](docs/reports/cleanroom_relwalk_pebble_134492.md#pebble_sched-scheduling-with-recomputation)) |
+| **Early-Hub Tail LNS** | `cpp/early_hub_tail_lns/` | C++20 | Rebuilds a connected cluster of targets around retained hubs (`-3` ops) |
 | **Wave 19–22 Diagnostic & Research Prototypes** | `cpp/struct_solver_v6/`, `cpp/cf_pairhub/`, `cpp/horner_mitm/`, `cpp/dag_sa_lns/`, `cpp/d3_rolling_synth/`, `cpp/d3_warm_collapse/`, `cpp/joint_beam_synth/`, `cpp/struct_lns_v2/`, `cuda/cosynth_gpu/` | C++20 / CUDA | Matched causal ablation prototypes (Non-Monotone Whole-DAG SA + Cone LNS, `D3` Rolling/Warm Collapse, Joint Beam, `Struct-LNS v2`, `CoSynth-GPU`) — all ASan+UBSan / GPU unit-tested |
 | **W&B Telemetry** | `src/wandb_logger.py` | Python / W&B | Automatic `.env` loading, zero secret leakage, auto-disabled during unit tests, wired across eval/store/CP-SAT (`15/15` Python tests passing) |
 
@@ -106,6 +111,7 @@ make -C cpp/struct_solver test
 make -C cpp/bigbank test
 make -C cpp/d3mitm test
 make -C cpp/triwalk clean all test
+make -C cpp/relwalk all test
 ```
 
 ### 2. Build & Run the CUDA D2 v6 GPU Test Suite (`13,916` Checks)
@@ -149,6 +155,7 @@ Every algorithmic iteration in this project was validated with paired head-to-he
   - [Turing GPU searches: D3-Hub, Cone-Hub, SM-GCGA and BasisBeam](docs/reports/turing_gpu_d3hub_smgcga_report.md)
   - [Triwalk v2](docs/reports/triwalk_v2_report.md) · [Triwalk v3](docs/reports/triwalk_v3_report.md) · [Triwalk v4](docs/reports/triwalk_v4_report.md)
   - [CUDA D2 Engine (v1–v4)](docs/reports/cuda_d2_engine_report.md) · [CUDA D2 v5](docs/reports/cuda_v5_report.md) · [CUDA D2 v6](docs/reports/cuda_v6_report.md)
+  - [Relwalk, Pebble-Sched and Early-Hub LNS (134,492 ops)](docs/reports/cleanroom_relwalk_pebble_134492.md)
 
 ---
 

@@ -115,6 +115,10 @@ cpp/lab_constructive/test_lab_constructive
 cpp/struct_decomp_v2/extract_hg
 cpp/struct_decomp_v2/compile_dag
 cpp/struct_decomp_v2/test_struct_decomp_v2
+cpp/relwalk/relwalk
+cpp/relwalk/test_relwalk
+cpp/pebble_sched/pebble_sched
+cpp/early_hub_tail_lns/early_hub_tail_lns
 cpp/trunk_sa_v2/trunk_sa_v2
 cpp/trunk_sa_v2/test_trunk_sa_v2
 cpp/trunk_sa_v3/trunk_sa_v3
