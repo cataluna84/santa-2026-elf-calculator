@@ -68,6 +68,8 @@ cpp/horner_mitm/test_horner_mitm
 cpp/tests/test_verifier
 cuda/d2_engine/d2_engine
 cuda/d2_engine/test_d2_engine
+cuda/d3hub_gpu/d3hub_gpu
+cuda/d3hub_gpu/d3hub_cpu
 cuda/gpu_synth/gpu_synth
 cuda/gpu_synth/test_gpu_synth
 cuda/gpu_synth_v2/gpu_synth_v2

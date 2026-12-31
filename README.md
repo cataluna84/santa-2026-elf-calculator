@@ -82,6 +82,9 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete technical deep
 | **Triwalk v5 / v6 / v7 / v8** | `cpp/triwalk/`, `cpp/triwalk_v6/`, `cpp/triwalk_v7/`, `cpp/triwalk_v8/` | C++20 / pthreads | Memetic crossover (Move 11), Peak-48 decompression (Move 12), `Off1×Off1` 3-op MITM / internal LLL / mid-tree R&R (v6), **Implicit Zero-RAM Exact-`D2(V_rem)` Bilinear Oracle** (`Move 17/17B-rev/17D` over `~103M` values in `~1.5 µs`) + 2-target CF shared-hub rebuild (`Move 18`), `222/222` ASan+UBSan passing |
 | **Bilinear-MITM v4 & v5-Lean** | `cuda/bilinear_mitm_v4/`, `cuda/bilinear_mitm_v5/` | CUDA C++20 (`sm_75`) | 8 GiB 128-bit blocked `D2`/`D3` Bloom GPU bilinear & Dense-K5 / Exact-Div K5 Dual oracle with async Pollard-Rho, soft-reg-cap, and multi-target backward hub collision |
 | **Beam-MITM GPU** | `cuda/beam_mitm_gpu/` | CUDA C++20 (`sm_75`) | Zero-truncation 8 GiB `D2`/`D3` Bloom, GPU-parallel 6-op multi-step backward Horner peel beam (`W=65k`), 100% full-`D2` streaming (`D2±D2`, `D2*K±D2`), 2-target `pair_ripout`, and clean-slate Cold growing-DAG probe |
+| **D3-Hub & Cone-Hub LNS** | `cuda/d3hub_gpu/`, `cuda/cone_hub_lns/` | CUDA C++17 (`sm_75`) / Python | Removes groups of targets and rebuilds them around shared values, using an exact table of everything two steps away (`-11` ops, [report](docs/reports/turing_gpu_d3hub_smgcga_report.md)) |
+| **SM-GCGA & BasisBeam (negative results)** | `cuda/sm_gcga_gpu/`, `cuda/gpu_basisbeam/` | CUDA C++17 (`sm_75`) / Python | Whole-program annealing (0 of 64 puzzles improved) and shared-basis growth (0 of 12). SM-GCGA is original code but [not isolated clean-room work](docs/reports/turing_gpu_d3hub_smgcga_report.md#sm_gcga_gpu-annealing-on-the-value-set) |
+| **Candidate Check** | `src/gate_eval.py` | Python | Rejects invalid programs, regressions, changes that save nothing, and missing or false lineage records |
 | **StructInv (Exact Generator-Inversion)** | `cpp/struct_inv/` | C++20 / OpenMP | First-principles latent atom + binary/NAF-prefix chain + target-Steiner compiler (`shared`), smooth-factor vector-chain + exact-div (`mult`), and bounded-slack `Warm-Hub-Inject` (`-308` ops at `0.0h` GPU) |
 | **Triwalk v9 / v10 & MinPeakSched** | `cpp/triwalk_v9/`, `cpp/triwalk_v10/`, `cpp/min_peak_sched/` | C++20 / OpenMP | Soft-cap register rescue (`Triwalk v9`), pair collapse (`v10`), and standalone multi-heuristic minimum-peak register scheduler (`MinPeakSched`, cutting `pk48` from `53 -> 11`) |
 | **Wave 19–22 Diagnostic & Research Prototypes** | `cpp/struct_solver_v6/`, `cpp/cf_pairhub/`, `cpp/horner_mitm/`, `cpp/dag_sa_lns/`, `cpp/d3_rolling_synth/`, `cpp/d3_warm_collapse/`, `cpp/joint_beam_synth/`, `cpp/struct_lns_v2/`, `cuda/cosynth_gpu/` | C++20 / CUDA | Matched causal ablation prototypes (Non-Monotone Whole-DAG SA + Cone LNS, `D3` Rolling/Warm Collapse, Joint Beam, `Struct-LNS v2`, `CoSynth-GPU`) — all ASan+UBSan / GPU unit-tested |
@@ -143,6 +146,7 @@ Every algorithmic iteration in this project was validated with paired head-to-he
   - [StructSolver v2](docs/reports/struct_v2_report.md) · [StructSolver v3](docs/reports/struct_v3_report.md)
   - [BigBank v1](docs/reports/bigbank_v1_report.md) · [BigBank v2](docs/reports/bigbank_v2_report.md)
   - [D3-MITM v1](docs/reports/d3mitm_v1_report.md)
+  - [Turing GPU searches: D3-Hub, Cone-Hub, SM-GCGA and BasisBeam](docs/reports/turing_gpu_d3hub_smgcga_report.md)
   - [Triwalk v2](docs/reports/triwalk_v2_report.md) · [Triwalk v3](docs/reports/triwalk_v3_report.md) · [Triwalk v4](docs/reports/triwalk_v4_report.md)
   - [CUDA D2 Engine (v1–v4)](docs/reports/cuda_d2_engine_report.md) · [CUDA D2 v5](docs/reports/cuda_v5_report.md) · [CUDA D2 v6](docs/reports/cuda_v6_report.md)
 
@@ -151,7 +155,7 @@ Every algorithmic iteration in this project was validated with paired head-to-he
 ## Engineering Methodology (Factory Multi-Agent Orchestration)
 
 This repository was engineered through an autonomous research-and-implementation loop powered by **Factory Droid**:
-1. **Strict Clean-Room Discipline:** Every solver, number-theoretic primitive, GPU kernel, and verifier was written from scratch; external leaderboard scores were tracked solely as benchmark targets.
+1. **Strict Clean-Room Discipline:** Every solver, number-theoretic primitive, GPU kernel, and verifier was written from scratch; external leaderboard scores were tracked solely as benchmark targets. One exception to isolation is `cuda/sm_gcga_gpu/`: its code is original, but a third-party scheduler was open while it was written.
 2. **Paired Ablation Discipline:** Every new engine (`StructSolver v3`, `BigBank v2`, `D3-MITM`, `Triwalk v3/v4`, `CUDA D2 v5/v6`) was evaluated head-to-head against a bit-identical warm-start control on the stratified `dev40_scored` benchmark before scaling to the 1,000-puzzle fleet.
 3. **Hardware-Aware Concurrency:** Local CPU solver builds/sweeps, local RTX 2070 CUDA kernel development, and remote private Kaggle 10-worker CPU/GPU batches were scheduled concurrently with zero resource contention and monotone verification gates.
 4. **Zero-Regression Store:** All candidate outputs pass an independent strict Python verifier before monotone ingestion into the best-of store, automatically logging score deltas, family breakdowns, and peak-register histograms to Weights & Biases.
