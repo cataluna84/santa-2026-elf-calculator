@@ -97,8 +97,10 @@ class TestCleanroomEngines(unittest.TestCase):
         self.check_shorter(json.loads(pebble_jobs.load_programs(out)[PID]), len(self.head))
 
     def run_pebble(self, job, binary="pebble_sched", seed=1):
+        output = self.dir / f"{PID}.out"
+        output.unlink(missing_ok=True)
         self.run_ok(CPP / "pebble_sched" / binary, 4, 1, seed, self.dir, job)
-        pid, program = pebble_jobs.read_out(self.dir / f"{PID}.out")
+        pid, program = pebble_jobs.read_out(output)
         self.assertEqual(pid, PID)
         return program
 
@@ -168,7 +170,9 @@ class TestCleanroomEngines(unittest.TestCase):
         pebble_jobs.write_job(job, self.toy([3, 7], [3, 7]), [["+", 0, 1, 2], ["+", 0, 1, 2]])
         for seed in (1, 2, 3):
             with self.subTest(seed=seed):
-                self.assertEqual(self.run_pebble(job, "pebble_sched_asan", seed), [])
+                program = self.run_pebble(job, "pebble_sched_asan", seed)
+                self.assertEqual(program, [])
+                self.check_shorter(program, 2)
 
 
 if __name__ == "__main__":

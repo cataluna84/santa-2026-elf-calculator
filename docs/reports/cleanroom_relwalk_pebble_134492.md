@@ -2,7 +2,7 @@
 
 The clean-room program set went from **135,665 to 134,492 ops** (−1,173, −0.86%), or 4.9993 ops per target. Two new CPU solvers account for nearly all of it: `relwalk` (−1,006) and `pebble_sched` (−153).
 
-The final set was replayed with `src/verifier.py`: 1,000 of 1,000 puzzles valid, 26,902 targets covered, longest program 301 ops, peak register use 48. It has not been submitted to Kaggle. The last leaderboard-verified clean-room result is still 138,648.
+The final set was replayed with `src/verifier.py`: 1,000 of 1,000 puzzles valid, 26,902 targets covered, longest program 301 ops, peak register use 48. It has not been submitted to Kaggle. The earlier clean-room submission scored 138,648. The separate 123,525 leaderboard score came from a public notebook, not these solvers.
 
 Only clean-room programs were used as search inputs. Public programs were read by the acceptance check alone, to reject results that looked too much like one (see [Limits](#limits)).
 

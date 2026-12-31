@@ -30,7 +30,7 @@ Built with **C++20**, **CUDA (`sm_75`)**, **Python (OR-Tools CP-SAT, NumPy, SciP
 | Later clean-room waves (start of the next stage) | 135,665 | 5.043 | 0.0910× | — | Local verifier only |
 | `Relwalk` + `Pebble-Sched` + `Early-Hub LNS` | **134,492** | **4.999** | **0.0902×** | — | Always-valid local search (`-1,006`) and scheduling with recomputation (`-153`); local verifier only, not submitted ([report](docs/reports/cleanroom_relwalk_pebble_134492.md)) |
 
-**Total Reduction:** **`-1,355,887` ops (`-91.0%`)** vs official sample baseline and **`-42,597` ops (`-24.1%`)** vs Clean-Room Baseline #1. The `134,492` set is verified locally by `src/verifier.py`. The last result verified live on the Kaggle leaderboard is `138,648` (ref `60276428`).
+**Total Reduction:** **`-1,355,887` ops (`-91.0%`)** vs official sample baseline and **`-42,597` ops (`-24.1%`)** vs Clean-Room Baseline #1. The `134,492` clean-room set passed `src/verifier.py` locally and was not submitted. The earlier clean-room submission scored `138,648` (ref `60276428`). A separate submission from a public notebook scored `123,525` on Kaggle. It is not part of the clean-room results.
 
 ### Per-Family Breakdown at Clean-Room Head (`134,492` ops)
 
