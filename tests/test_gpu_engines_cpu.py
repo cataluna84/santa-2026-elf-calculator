@@ -90,6 +90,45 @@ class TestD3Hub(Toy):
         self.assertLessEqual(res.length, 7)
         self.assertEqual(json.loads(log.getvalue().splitlines()[-1])["verified_len"], res.length)
 
+    def test_cpu_reference_preserves_empty_program_when_all_targets_are_starts(self):
+        puzzles = self.dir / "trivial_puzzles.csv"
+        init = self.dir / "trivial_init.csv"
+        out = self.dir / "trivial_out.csv"
+        write_csv(
+            puzzles,
+            ["id", "starting_values", "targets", "value_limit", "registers"],
+            ["trivial", "[2,3]", "[2,3]", LIMIT, 48],
+            ["redundant", "[2,3]", "[2,3]", LIMIT, 48],
+        )
+        write_csv(
+            init,
+            ["id", "program"],
+            ["trivial", "[]"],
+            ["redundant", json.dumps([["+", 0, 1, 2]])],
+        )
+        log = io.StringIO()
+        with redirect_stdout(log):
+            run_d3hub.main([
+                "--puzzles", str(puzzles), "--init", str(init), "--ids", "trivial,redundant",
+                "--out", str(out), "--cpu", "--table-log2", "16", "--seconds", "2", "--max-iters", "5",
+            ])
+        reports = [json.loads(line) for line in log.getvalue().splitlines()]
+        self.assertEqual(len(reports), 2)
+        self.assertEqual(reports[0]["verified_len"], 0)
+        self.assertEqual(reports[1]["verified_len"], 0)
+        with out.open(newline="") as f:
+            wins = {r["id"]: json.loads(r["program"]) for r in csv.DictReader(f)}
+        self.assertEqual(wins, {"redundant": []})
+
+        # Also exercise --destroy-stats directly across all strategies on the empty-target job.
+        job = self.dir / "trivial.job"
+        job.write_text("trivial\n1000 48\n2 3\n2 3\n\n")
+        proc = subprocess.run(
+            [str(CUDA / "d3hub_gpu" / "d3hub_cpu"), "--job", str(job), "--destroy-stats", "20"],
+            check=True, capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 0)
+
 
 class PruneDevice:
     """Stands in for the GPU: memory is host bytes and the kernel drops unused values."""

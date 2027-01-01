@@ -308,18 +308,22 @@ class CpuKernelBackend:
                 if b > 1 and a >= b and (a % b) == 0: self._ht_try_insert(a // b, pack_meta(2, 3, di, ki, 2))
                 if a > 1 and b >= a and (b % a) == 0: self._ht_try_insert(b // a, pack_meta(2, 3, ki, di, 3))
         P = min(len(uniq_vals), pair_cap)
+        # Phase 3 (cost 2): diagonal D1[i] op D1[i] before off-diagonal cost-3 witnesses.
         for i in range(P):
             a = uniq_vals[i]
-            for j in range(i, P):
+            if a <= VL - a: self._ht_try_insert(a + a, pack_meta(2, 0, i, i, 4))
+            if a > 1 and a <= VL // a: self._ht_try_insert(a * a, pack_meta(2, 2, i, i, 4))
+        # Phase 4 (cost 3): off-diagonal D1[i] op D1[j] (i < j).
+        for i in range(P):
+            a = uniq_vals[i]
+            for j in range(i + 1, P):
                 b = uniq_vals[j]
-                c4 = 2 if i == j else 3
-                if b <= VL - a: self._ht_try_insert(a + b, pack_meta(c4, 0, i, j, 4))
-                if a > b: self._ht_try_insert(a - b, pack_meta(c4, 1, i, j, 4))
-                elif b > a: self._ht_try_insert(b - a, pack_meta(c4, 1, j, i, 4))
-                if a > 1 and b > 1 and b <= VL // a: self._ht_try_insert(a * b, pack_meta(c4, 2, i, j, 4))
-                if i != j:
-                    if b > 1 and a >= b and (a % b) == 0: self._ht_try_insert(a // b, pack_meta(c4, 3, i, j, 4))
-                    if a > 1 and b >= a and (b % a) == 0: self._ht_try_insert(b // a, pack_meta(c4, 3, j, i, 4))
+                if b <= VL - a: self._ht_try_insert(a + b, pack_meta(3, 0, i, j, 4))
+                if a > b: self._ht_try_insert(a - b, pack_meta(3, 1, i, j, 4))
+                elif b > a: self._ht_try_insert(b - a, pack_meta(3, 1, j, i, 4))
+                if a > 1 and b > 1 and b <= VL // a: self._ht_try_insert(a * b, pack_meta(3, 2, i, j, 4))
+                if b > 1 and a >= b and (a % b) == 0: self._ht_try_insert(a // b, pack_meta(3, 3, i, j, 4))
+                if a > 1 and b >= a and (b % a) == 0: self._ht_try_insert(b // a, pack_meta(3, 3, j, i, 4))
         return uniq_vals, uniq_meta
 
     def probe_1op(self, T: int, v: int, VL: int) -> int:
@@ -531,14 +535,24 @@ class GpuKernelBackend:
                 ],
             )
         P = min(d1_len, d1_pair_cap)
-        total_m3 = (P * (P + 1)) // 2
-        for off in range(0, total_m3, D2_WORK_CHUNK):
-            wn = min(D2_WORK_CHUNK, total_m3 - off)
+        if P > 0:
+            self.rt.launch(
+                "k_d2_insert", ((P + 255) // 256, 1, 1), (256, 1, 1),
+                [
+                    self.d_K, ctypes.c_uint32(klen), self.d_d1_vals, self.d_d1_meta,
+                    ctypes.c_uint32(d1_len), ctypes.c_uint64(VL), ctypes.c_uint32(3),
+                    ctypes.c_uint32(d1_pair_cap), ctypes.c_uint32(0), ctypes.c_uint32(P),
+                    self.d_ht_key, self.d_ht_meta, self.d_uniq_idx, self.d_count,
+                ],
+            )
+        total_m4 = (P * (P - 1)) // 2 if P >= 2 else 0
+        for off in range(0, total_m4, D2_WORK_CHUNK):
+            wn = min(D2_WORK_CHUNK, total_m4 - off)
             self.rt.launch(
                 "k_d2_insert", ((wn + 255) // 256, 1, 1), (256, 1, 1),
                 [
                     self.d_K, ctypes.c_uint32(klen), self.d_d1_vals, self.d_d1_meta,
-                    ctypes.c_uint32(d1_len), ctypes.c_uint64(VL), ctypes.c_uint32(3),
+                    ctypes.c_uint32(d1_len), ctypes.c_uint64(VL), ctypes.c_uint32(4),
                     ctypes.c_uint32(d1_pair_cap), ctypes.c_uint32(off), ctypes.c_uint32(wn),
                     self.d_ht_key, self.d_ht_meta, self.d_uniq_idx, self.d_count,
                 ],
@@ -776,6 +790,7 @@ def _solve_gpu_d2_mitm_seed(
     v_cap: int,
     d1_pair_cap: int,
     seed_variant: int,
+    enable_mt_sum: bool = True,
     enable_div_lift: bool,
     deadline: float,
     best_len_bound: int | None,
@@ -804,8 +819,9 @@ def _solve_gpu_d2_mitm_seed(
 
         # Sort uncovered targets ascending so mixed puzzles harvest easy smaller targets first!
         uncov.sort()
-        min_tb = uncov[0].bit_length()
-        cur_tb = max(t.bit_length() for t in uncov)
+        active_targets = uncov if enable_mt_sum else [uncov[0]]
+        uncov_set = set(uncov)
+        cur_tb = max(t.bit_length() for t in active_targets)
 
         d1_len = backend.build_gpu_d2(K, VL, d1_pair_cap=d1_pair_cap)
         if d1_len == 0:
@@ -818,8 +834,8 @@ def _solve_gpu_d2_mitm_seed(
             if vv not in k_set and vv not in d1_map:
                 d1_map[vv] = di
 
-        best_cand: list[tuple[int, int, int, list[tuple[str, int, int, int]], bool] | None] = [None]
-        # tuple: (cost, tie_key, T_hit, dedup_steps, inplace_last)
+        best_cand: list[tuple[int, tuple[int, int], int, list[tuple[str, int, int, int]], bool] | None] = [None]
+        # tuple: (cost, (neg_mt_hits, tie), T_hit, dedup_steps, inplace_last)
         def consider(T_hit: int, steps: Sequence[tuple[str, int, int, int]], inplace_last: bool = False) -> None:
             ded = _dedup_steps(steps, k_set)
             c = len(ded)
@@ -827,15 +843,16 @@ def _solve_gpu_d2_mitm_seed(
                 return
             # Slight deterministic jitter on seed_variant > 0 to diversify equal-cost ties across basins
             tie = rng.randrange(16) if seed_variant > 0 else 0
-            # Prefer smaller targets slightly on equal cost (builds clean mid-scale K)
+            mt_hits = sum(1 for _, _, _, vout in ded if vout in uncov_set) if enable_mt_sum else 0
             key_c = c
-            if best_cand[0] is None or (key_c, tie) < (best_cand[0][0], best_cand[0][1]):
-                best_cand[0] = (key_c, tie, T_hit, ded, inplace_last)
+            rank = (-mt_hits, tie)
+            if best_cand[0] is None or (key_c, rank) < (best_cand[0][0], best_cand[0][1]):
+                best_cand[0] = (key_c, rank, T_hit, ded, inplace_last)
 
         # === STAGE 1: Direct GPU D2 + 1-op off K (+ Exact Small-Divisor Lift T*d in D2) ===
         q1: list[int] = []
         t1: list[tuple[int, str, int, int]] = []
-        for T in uncov:
+        for T in active_targets:
             q1.append(T); t1.append((T, "direct", 0, T))
             for kv in K:
                 if T > kv: q1.append(T - kv); t1.append((T, "add", kv, T - kv))
@@ -874,7 +891,7 @@ def _solve_gpu_d2_mitm_seed(
             consider(T, full)
 
         # === STAGE 2: Balanced Factored-Shift GPU D2-MITM (for targets <= 46b where sqrt(T)<=23b) ===
-        fshift_targets = [T for T in uncov if 18 <= T.bit_length() <= 46]
+        fshift_targets = [T for T in active_targets if 18 <= T.bit_length() <= 46]
         if fshift_targets and (best_cand[0] is None or best_cand[0][0] > 3) and _load_fast_factor() is not None:
             shifts: list[tuple[int, int, int | None]] = [(0, 0, None)]
             for kv in K:
@@ -956,7 +973,7 @@ def _solve_gpu_d2_mitm_seed(
             nP = len(P_vals)
             qL: list[int] = []
             tL: list[tuple[int, int]] = []
-            for T in uncov:
+            for T in active_targets:
                 pos = bisect.bisect_left(P_vals, T)
                 lo_p, hi_p = max(0, pos - 12), min(nP, pos + 12)
                 for pv in P_vals[lo_p:hi_p]:
@@ -995,7 +1012,7 @@ def _solve_gpu_d2_mitm_seed(
 
             q4: list[int] = []
             t4: list[tuple[int, tuple[int, int] | None, int, int, int | None, int, int, int]] = []
-            for T in uncov:
+            for T in active_targets:
                 tb = T.bit_length()
                 hb = tb // 2
                 lo_b, hi_b = max(4, hb - 6), min(tb - 4, hb + 6)
@@ -1083,7 +1100,7 @@ def _solve_gpu_d2_mitm_seed(
             q5: list[int] = []
             t5: list[tuple[int, int, int, int | None, int, int, int]] = []
             # Build divisors v1 around (tb - 20) bits (so q1 is ~20 bits -> hits GPU D2!)
-            for T in uncov[:16]:
+            for T in active_targets[:16]:
                 tb = T.bit_length()
                 want_lo, want_hi = max(14, tb - 24), min(tb - 10, tb - 14)
                 v1_list: list[tuple[int, int, int | None]] = []
@@ -1422,32 +1439,46 @@ def build_semi_cold_seed(
     hi_anchors = parent_vals[:6]
 
     if keep_frac > 0.0 and parent_prog:
-        # Strictly strip >= 70% of parent (keep <= 30% early prefix!)
+        # Strictly strip >= 70% of parent (keep <= 30% early prefix) and remap the
+        # retained prefix onto a contiguous, genuinely defined register set 0..len(K)-1
+        # so skipped register indices never leave undefined gaps in K.
         k_ops = max(0, min(int(len(parent_prog) * 0.30), int(len(parent_prog) * keep_frac)))
-        regs: list[int | None] = [None] * max(puzzle.registers, MAX_VREGS)
-        for idx, sv in enumerate(puzzle.starting_values):
-            regs[idx] = sv
+        reg_map: dict[int, int] = {idx: idx for idx in range(len(puzzle.starting_values))}
+        regs: dict[int, int] = {idx: int(sv) for idx, sv in enumerate(puzzle.starting_values)}
+        VL = puzzle.value_limit
         for op, i, j, d in parent_prog[:k_ops]:
+            if i not in regs or j not in regs or i not in reg_map or j not in reg_map:
+                break
             a, b = regs[i], regs[j]
-            if a is None or b is None: break
-            v = a + b if op == "+" else (a - b if op == "-" else (a * b if op == "*" else a // b))
-            regs[d] = v
-            prog.append([op, i, j, d])
-            if d < len(K): K[d] = v
+            if op == "+":
+                v = a + b
+            elif op == "-":
+                if a <= b:
+                    break
+                v = a - b
+            elif op == "*":
+                v = a * b
+            elif op == "/":
+                if b <= 0 or (a % b) != 0:
+                    break
+                v = a // b
             else:
-                while len(K) < d: K.append(1)
+                break
+            if v < 1 or v > VL:
+                break
+            ci, cj = reg_map[i], reg_map[j]
+            if d in reg_map:
+                cd = reg_map[d]
+                K[cd] = v
+            else:
+                cd = len(K)
+                reg_map[d] = cd
                 K.append(v)
+            regs[d] = v
+            prog.append([op, ci, cj, cd])
             for m, tv in enumerate(puzzle.targets):
-                if tv == v: mask |= (1 << m)
-        # Compact K to valid live values up to highest written register
-        K = [int(regs[r]) for r in range(len(K)) if regs[r] is not None]
-        # Note: if parent skipped register indices, replay into contiguous K? Wait: prog already references exact indices!
-        # Keep exact register array up to len(K) with safe non-zero placeholders for untouched slots.
-        K_exact: list[int] = []
-        max_r = max([len(puzzle.starting_values) - 1] + [op[3] for op in prog])
-        for r in range(max_r + 1):
-            K_exact.append(int(regs[r]) if regs[r] is not None else int(puzzle.starting_values[0]))
-        K = K_exact
+                if tv == v:
+                    mask |= (1 << m)
     costs = [0 if ((mask >> m) & 1) else COST_INF for m in range(n_t)]
     return BeamState(K=K, prog=prog, covered_mask=mask, costs=costs), hi_anchors
 
@@ -1529,7 +1560,8 @@ def run_basisbeam_puzzle(
                 puzzle, backend,
                 init_K=init_K, init_prog=init_prog,
                 v_cap=v_cap, d1_pair_cap=cfg.d1_pair_cap,
-                seed_variant=seed_idx, enable_div_lift=cfg.enable_div_lift,
+                seed_variant=seed_idx, enable_mt_sum=cfg.enable_mt_sum,
+                enable_div_lift=cfg.enable_div_lift,
                 deadline=t_seed_deadline,
                 best_len_bound=(best_verified[0] if best_verified is not None else None),
             )
@@ -1615,10 +1647,12 @@ def run_basisbeam_puzzle(
                         best_verified = (vr.length, cp, vr, ov_f)
 
     if len(diverse_archive) >= 2:
+        recomb_deadline = time.perf_counter() + min(5.0, max(1.0, cfg.time_budget_sec * 0.25))
         recomb = recombine_programs(
             puzzle.starting_values, puzzle.targets,
             [p for p, _, _ in diverse_archive], puzzle.value_limit,
             reg_cap=puzzle.registers, max_vregs=1024, seed=cfg.seed + 999,
+            deadline=recomb_deadline,
         )
         if recomb.feasible:
             vr = verify_program(puzzle, recomb.program)

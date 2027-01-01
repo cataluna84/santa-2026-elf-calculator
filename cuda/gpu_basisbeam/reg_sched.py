@@ -14,6 +14,7 @@ semantics:
 from __future__ import annotations
 
 import random
+import time
 from dataclasses import dataclass
 from typing import Sequence
 
@@ -548,6 +549,7 @@ def recombine_programs(
     *,
     max_vregs: int = 64,
     seed: int = 42,
+    deadline: float | None = None,
 ) -> ScheduleResult:
     """Cross-recipe DAG recombination across multiple diverse archive programs.
 
@@ -595,45 +597,84 @@ def recombine_programs(
         if not changed:
             break
 
-    # Greedy shared-set selection: pick cheapest marginal-cost target chain one by one
+    # Greedy shared-set selection: pick cheapest marginal-cost target chain one by one.
+    # Memoize per fixed selected_vals whenever a subproblem's result did not depend on
+    # blocking an outer ancestor in `visiting`, preventing exponential re-expansion on
+    # shared-ancestor DAGs (such as Fibonacci addition chains).
     selected_vals: set[int] = set(start_set)
     chosen_recipe: dict[int, tuple[str, int, int]] = {}
-
-    def _marginal_chain(val: int, visiting: set[int]) -> list[tuple[int, str, int, int]] | None:
-        if val in selected_vals:
-            return []
-        if val in visiting or val not in recipes:
-            return None
-        visiting.add(val)
-        best_chain: list[tuple[int, str, int, int]] | None = None
-        for op, va, vb in recipes[val]:
-            ca = _marginal_chain(va, visiting)
-            if ca is None:
-                continue
-            cb = [] if va == vb else _marginal_chain(vb, visiting)
-            if cb is None:
-                continue
-            # Deduplicate steps in chain
-            merged: list[tuple[int, str, int, int]] = []
-            seen: set[int] = set(selected_vals)
-            for item in ca + cb + [(val, op, va, vb)]:
-                if item[0] not in seen:
-                    seen.add(item[0])
-                    merged.append(item)
-            if best_chain is None or len(merged) < len(best_chain):
-                best_chain = merged
-        visiting.remove(val)
-        return best_chain
+    max_expansions = max(4096, len(recipes) * 32)
 
     remaining = sorted(target_set - selected_vals)
     while remaining:
+        if deadline is not None and time.perf_counter() > deadline:
+            return ScheduleResult(False, [], 999, 0, 0, "Recombination deadline exceeded")
+        memo: dict[int, list[tuple[int, str, int, int]] | None] = {}
+        expansions = 0
+        budget_hit = False
+
+        def _marginal_chain(
+            val: int, visiting: set[int]
+        ) -> tuple[list[tuple[int, str, int, int]] | None, set[int]]:
+            nonlocal expansions, budget_hit
+            if val in selected_vals:
+                return [], set()
+            if val in memo:
+                return memo[val], set()
+            if val in visiting:
+                return None, {val}
+            if val not in recipes:
+                memo[val] = None
+                return None, set()
+            expansions += 1
+            if expansions > max_expansions or (deadline is not None and time.perf_counter() > deadline):
+                budget_hit = True
+                return None, {val}
+            visiting.add(val)
+            best_chain: list[tuple[int, str, int, int]] | None = None
+            blocked_by: set[int] = set()
+            for op, va, vb in recipes[val]:
+                ca, ba = _marginal_chain(va, visiting)
+                blocked_by.update(ba)
+                if budget_hit:
+                    break
+                if ca is None:
+                    continue
+                if va == vb:
+                    cb: list[tuple[int, str, int, int]] | None = []
+                else:
+                    cb, bb = _marginal_chain(vb, visiting)
+                    blocked_by.update(bb)
+                    if budget_hit:
+                        break
+                    if cb is None:
+                        continue
+                # Deduplicate steps in chain
+                merged: list[tuple[int, str, int, int]] = []
+                seen: set[int] = set(selected_vals)
+                for item in ca + cb + [(val, op, va, vb)]:
+                    if item[0] not in seen:
+                        seen.add(item[0])
+                        merged.append(item)
+                if best_chain is None or len(merged) < len(best_chain):
+                    best_chain = merged
+            visiting.remove(val)
+            outer_blocks = blocked_by - {val}
+            if not budget_hit and not outer_blocks:
+                memo[val] = best_chain
+            return best_chain, outer_blocks
+
         best_t = None
         best_ch = None
         for t in remaining:
-            ch = _marginal_chain(t, set())
+            ch, _ = _marginal_chain(t, set())
+            if budget_hit:
+                break
             if ch is not None and (best_ch is None or len(ch) < len(best_ch)):
                 best_ch = ch
                 best_t = t
+        if budget_hit:
+            return ScheduleResult(False, [], 999, 0, 0, "Recombination expansion budget exceeded")
         if best_ch is None or best_t is None:
             return ScheduleResult(False, [], 999, 0, 0, "Recombination failed to cover all targets")
         for val, op, va, vb in best_ch:
