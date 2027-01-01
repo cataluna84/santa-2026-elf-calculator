@@ -39,6 +39,10 @@ python -m src.gap_targets --submission <base.csv> --lengths pub/lengths/*/length
 Closing every gap still gives only about 123,183, because published lengths are just a few instructions
 better. To reach gold, the engines have to find new search wins; merging public work is not enough.
 
+First pass: `relwalk --seconds 60 --threads 4 --kmax 25 --cycle 60` over all 44 gap puzzles, starting
+from the 123,242 pool, found 0 wins. The pool programs already sit in deep local minima, so
+60 s per puzzle is not enough to beat them.
+
 ## Next steps toward gold
 
 1. Give search time to gap puzzles first: `relwalk --ids $(python -m src.gap_targets ... --ids-only)`.
