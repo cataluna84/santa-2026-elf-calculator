@@ -1,4 +1,7 @@
+#include <cstdlib>
+#include <fstream>
 #include <functional>
+#include <mutex>
 #include "regbeam_solver.hpp"
 
 #include <algorithm>
@@ -49,6 +52,28 @@ std::vector<santa2026::Instruction> from_sched_prog(const std::vector<reg_sched:
             static_cast<int>(ins.d)});
     }
     return out;
+}
+
+// Optionally record verified wide schedules (peak 49..56, shorter than HEAD_LENGTH)
+// for downstream register-compaction rescue when WIDE_PATH and HEAD_LENGTH are set.
+static reg_sched::ScheduleResult capture_wide(reg_sched::ScheduleResult sr) {
+    const char* path = std::getenv("WIDE_PATH");
+    const char* head_env = std::getenv("HEAD_LENGTH");
+    if (!path || !*path || !head_env || !*head_env) return sr;
+    const int head_len = std::atoi(head_env);
+    if (head_len <= 0 || !sr.verified || !sr.valid_program ||
+        sr.peak_registers < 49 || sr.peak_registers > 56 ||
+        sr.program.size() >= static_cast<size_t>(head_len)) {
+        return sr;
+    }
+    const auto text = santa2026::serialize_program(from_sched_prog(sr.program));
+    static std::mutex mu;
+    static std::unordered_set<std::string> seen;
+    std::lock_guard<std::mutex> lock(mu);
+    if (seen.insert(text).second) {
+        std::ofstream(path, std::ios::app) << text << '\n';
+    }
+    return sr;
 }
 
 reg_sched::FixedDag dag_to_fixed_dag(const santa2026::Puzzle& puzzle, const SsaDag& dag) {
@@ -494,7 +519,7 @@ bool check_partial_dag_peak(
     opts.verify = false;            // partial DAG does not cover all targets yet
     opts.check_competition_limits = false;
 
-    reg_sched::ScheduleResult sr = reg_sched::schedule_fixed_dag(spec, fd, opts);
+    reg_sched::ScheduleResult sr = capture_wide(reg_sched::schedule_fixed_dag(spec, fd, opts));
     if (!sr.error.empty() || sr.peak_registers <= 0) return false;
     out_peak = sr.peak_registers;
     return sr.peak_registers <= max_allowed_peak;
@@ -1868,7 +1893,7 @@ bool schedule_and_verify_dag(
         opts.verify = true;
         opts.check_competition_limits = true;
 
-        reg_sched::ScheduleResult sr = reg_sched::schedule_fixed_dag(spec, fd, opts);
+        reg_sched::ScheduleResult sr = capture_wide(reg_sched::schedule_fixed_dag(spec, fd, opts));
         if (!sr.feasible || !sr.verified) return false;
         auto prog = from_sched_prog(sr.program);
         auto vr = santa2026::verify_program(puzzle, prog, true);
@@ -1898,7 +1923,7 @@ bool schedule_and_verify_dag(
         opts.verify = true;
         opts.check_competition_limits = true;
 
-        reg_sched::ScheduleResult sr = reg_sched::schedule_value_set(spec, vset, opts);
+        reg_sched::ScheduleResult sr = capture_wide(reg_sched::schedule_value_set(spec, vset, opts));
         if (!sr.feasible || !sr.verified) return false;
         auto prog = from_sched_prog(sr.program);
         auto vr = santa2026::verify_program(puzzle, prog, true);
@@ -2020,7 +2045,7 @@ int run_fast_phase_c1_sweep(
         opts.seed = ++sched_seed;
         opts.verify = true;
         opts.check_competition_limits = true;
-        auto sr = reg_sched::schedule_fixed_dag(spec, fd, opts);
+        auto sr = capture_wide(reg_sched::schedule_fixed_dag(spec, fd, opts));
         if (sr.feasible && sr.verified) {
             auto prog = from_sched_prog(sr.program);
             auto vr = santa2026::verify_program(puzzle, prog, true);
@@ -2037,7 +2062,7 @@ int run_fast_phase_c1_sweep(
                 opts.mode = reg_sched::Mode::Thorough;
                 opts.time_budget_ms = 120.0;
                 opts.seed = ++sched_seed;
-                auto srt = reg_sched::schedule_fixed_dag(spec, fd, opts);
+                auto srt = capture_wide(reg_sched::schedule_fixed_dag(spec, fd, opts));
                 if (srt.feasible && srt.verified) {
                     auto prog = from_sched_prog(srt.program);
                     auto vr = santa2026::verify_program(puzzle, prog, true);
@@ -2286,7 +2311,7 @@ bool run_phase_c3_peak_shed(
         opts.seed = ++sched_seed;
         opts.verify = true;
         opts.check_competition_limits = true;
-        auto sr = reg_sched::schedule_fixed_dag(spec, fd, opts);
+        auto sr = capture_wide(reg_sched::schedule_fixed_dag(spec, fd, opts));
         if (sr.feasible && sr.verified) {
             auto prog = from_sched_prog(sr.program);
             auto vr = santa2026::verify_program(puzzle, prog, true);
@@ -2323,7 +2348,7 @@ bool run_phase_c3_peak_shed(
         opts.seed = ++sched_seed;
         opts.verify = true;
         opts.check_competition_limits = true;
-        auto sr = reg_sched::schedule_fixed_dag(spec, fd, opts);
+        auto sr = capture_wide(reg_sched::schedule_fixed_dag(spec, fd, opts));
         if (!sr.feasible || !sr.verified) return false;
         auto prog = from_sched_prog(sr.program);
         auto vr = santa2026::verify_program(puzzle, prog, true);
@@ -2501,7 +2526,7 @@ bool run_phase_c_clone_consolidation(
         opts.seed = ++sched_seed;
         opts.verify = true;
         opts.check_competition_limits = true;
-        auto sr = reg_sched::schedule_fixed_dag(spec, fd, opts);
+        auto sr = capture_wide(reg_sched::schedule_fixed_dag(spec, fd, opts));
         if (sr.feasible && sr.verified) {
             auto prog = from_sched_prog(sr.program);
             auto vr = santa2026::verify_program(puzzle, prog, true);
@@ -2517,7 +2542,7 @@ bool run_phase_c_clone_consolidation(
             opts.mode = reg_sched::Mode::Thorough;
             opts.time_budget_ms = 120.0;
             opts.seed = ++sched_seed;
-            auto srt = reg_sched::schedule_fixed_dag(spec, fd, opts);
+            auto srt = capture_wide(reg_sched::schedule_fixed_dag(spec, fd, opts));
             if (srt.feasible && srt.verified) {
                 auto prog = from_sched_prog(srt.program);
                 auto vr = santa2026::verify_program(puzzle, prog, true);
@@ -2898,7 +2923,7 @@ void run_gpu_warm_polish(
         opts.verify = true;
         opts.check_competition_limits = true;
 
-        auto sr = reg_sched::schedule_fixed_dag(spec, fd, opts);
+        auto sr = capture_wide(reg_sched::schedule_fixed_dag(spec, fd, opts));
         if (sr.feasible && sr.verified) {
             auto prog = from_sched_prog(sr.program);
             auto vr = santa2026::verify_program(puzzle, prog, true);
@@ -2916,7 +2941,7 @@ void run_gpu_warm_polish(
             opts.mode = reg_sched::Mode::Thorough;
             opts.time_budget_ms = 120.0;
             opts.seed = ++sched_seed;
-            auto srt = reg_sched::schedule_fixed_dag(spec, fd, opts);
+            auto srt = capture_wide(reg_sched::schedule_fixed_dag(spec, fd, opts));
             if (srt.feasible && srt.verified) {
                 auto prog = from_sched_prog(srt.program);
                 auto vr = santa2026::verify_program(puzzle, prog, true);
@@ -2932,7 +2957,7 @@ void run_gpu_warm_polish(
                 opts.max_recomputations = spare_recomp;
                 opts.time_budget_ms = 160.0;
                 opts.seed = ++sched_seed;
-                auto srr = reg_sched::schedule_fixed_dag(spec, fd, opts);
+                auto srr = capture_wide(reg_sched::schedule_fixed_dag(spec, fd, opts));
                 if (srr.feasible && srr.verified) {
                     auto prog = from_sched_prog(srr.program);
                     auto vr = santa2026::verify_program(puzzle, prog, true);
@@ -2992,7 +3017,7 @@ void run_gpu_warm_polish(
         opts.seed = ++sched_seed;
         opts.verify = true;
         opts.check_competition_limits = true;
-        auto sr = reg_sched::schedule_fixed_dag(spec, fd, opts);
+        auto sr = capture_wide(reg_sched::schedule_fixed_dag(spec, fd, opts));
         if (!sr.feasible || !sr.verified) return false;
         auto prog = from_sched_prog(sr.program);
         auto vr = santa2026::verify_program(puzzle, prog, true);
@@ -3067,7 +3092,7 @@ void run_gpu_warm_polish(
             opts.verify = true;
             opts.check_competition_limits = true;
 
-            auto sr = reg_sched::schedule_fixed_dag(spec, fd, opts);
+            auto sr = capture_wide(reg_sched::schedule_fixed_dag(spec, fd, opts));
             if (sr.feasible && sr.verified) {
                 auto prog = from_sched_prog(sr.program);
                 auto vr = santa2026::verify_program(puzzle, prog, true);
@@ -3083,7 +3108,7 @@ void run_gpu_warm_polish(
                 opts.mode = reg_sched::Mode::Thorough;
                 opts.time_budget_ms = 100.0;
                 opts.seed = ++sched_seed;
-                auto srt = reg_sched::schedule_fixed_dag(spec, fd, opts);
+                auto srt = capture_wide(reg_sched::schedule_fixed_dag(spec, fd, opts));
                 if (srt.feasible && srt.verified) {
                     auto prog = from_sched_prog(srt.program);
                     auto vr = santa2026::verify_program(puzzle, prog, true);
@@ -4490,12 +4515,12 @@ bool stage4b_two_epoch_monolithic_cut(
             o1.verify = true;
             o1.check_competition_limits = true;
 
-            auto sr1 = reg_sched::schedule_fixed_dag(spec1, fd1, o1);
+            auto sr1 = capture_wide(reg_sched::schedule_fixed_dag(spec1, fd1, o1));
             if (!sr1.feasible || !sr1.verified) {
                 o1.mode = reg_sched::Mode::Thorough;
                 o1.time_budget_ms = 320.0;
                 o1.seed = ++local_seed;
-                sr1 = reg_sched::schedule_fixed_dag(spec1, fd1, o1);
+                sr1 = capture_wide(reg_sched::schedule_fixed_dag(spec1, fd1, o1));
             }
             if (!sr1.feasible || !sr1.verified || sr1.topo_order.size() != sr1.program.size()) continue;
 
@@ -4659,13 +4684,13 @@ bool stage4b_two_epoch_monolithic_cut(
             o2.verify = true;
             o2.check_competition_limits = true;
 
-            auto sr2 = reg_sched::schedule_fixed_dag(spec2, fd2, o2);
+            auto sr2 = capture_wide(reg_sched::schedule_fixed_dag(spec2, fd2, o2));
             if (!sr2.feasible || !sr2.verified) {
                 o2.mode = reg_sched::Mode::Thorough;
                 o2.max_recomputations = e2_spare;
                 o2.time_budget_ms = 360.0;
                 o2.seed = ++local_seed;
-                sr2 = reg_sched::schedule_fixed_dag(spec2, fd2, o2);
+                sr2 = capture_wide(reg_sched::schedule_fixed_dag(spec2, fd2, o2));
             }
             if (!sr2.feasible || !sr2.verified) continue;
 
@@ -4809,7 +4834,7 @@ bool remat_compact_dag_to_48(
     opts0.verify = true;
     opts0.check_competition_limits = true;
 
-    reg_sched::ScheduleResult sr0 = reg_sched::schedule_fixed_dag(spec, fd0, opts0);
+    reg_sched::ScheduleResult sr0 = capture_wide(reg_sched::schedule_fixed_dag(spec, fd0, opts0));
     out_remat.peak_before = sr0.peak_registers;
     if (accept_sched(sr0, 0, "stage0")) return true;
 
@@ -4819,7 +4844,7 @@ bool remat_compact_dag_to_48(
         ot.mode = reg_sched::Mode::Thorough;
         ot.time_budget_ms = 240.0;
         ot.seed = seed + 11ULL;
-        auto srt = reg_sched::schedule_fixed_dag(spec, fd0, ot);
+        auto srt = capture_wide(reg_sched::schedule_fixed_dag(spec, fd0, ot));
         if (srt.peak_registers > 0 && (out_remat.peak_before <= 0 || srt.peak_registers < out_remat.peak_before)) {
             out_remat.peak_before = srt.peak_registers;
             sr0 = srt;
@@ -4835,7 +4860,7 @@ bool remat_compact_dag_to_48(
         ot.allow_cross_recipes = true;
         ot.time_budget_ms = 260.0;
         ot.seed = seed + 23ULL;
-        auto srv = reg_sched::schedule_value_set(spec, vset, ot);
+        auto srv = capture_wide(reg_sched::schedule_value_set(spec, vset, ot));
         if (accept_sched(srv, 0, "stage1")) return true;
     }
 
@@ -4855,13 +4880,13 @@ bool remat_compact_dag_to_48(
         orep.max_recomputations = std::min(max_remat_ops, 20);
         orep.time_budget_ms = 420.0;
         orep.seed = seed + 41ULL;
-        auto srv = reg_sched::schedule_value_set(spec, vset, orep);
+        auto srv = capture_wide(reg_sched::schedule_value_set(spec, vset, orep));
         if (accept_sched(srv, srv.num_recomputations, "stage2")) return true;
 
         orep.allow_cross_recipes = false;
         orep.time_budget_ms = 360.0;
         orep.seed = seed + 59ULL;
-        auto srf = reg_sched::schedule_fixed_dag(spec, fd0, orep);
+        auto srf = capture_wide(reg_sched::schedule_fixed_dag(spec, fd0, orep));
         if (accept_sched(srf, srf.num_recomputations, "stage2")) return true;
     }
 
@@ -5052,7 +5077,7 @@ bool remat_compact_dag_to_48(
             reg_sched::ScheduleOptions copts = opts0;
             copts.time_budget_ms = 35.0;
             copts.seed = ++local_seed;
-            auto csr = reg_sched::schedule_fixed_dag(spec, cfd, copts);
+            auto csr = capture_wide(reg_sched::schedule_fixed_dag(spec, cfd, copts));
             if (accept_sched(csr, 0, "stage3")) {
                 if (cands[ci].kind == 0) ++out_remat.unit_remats;
                 else if (cands[ci].kind == 1) ++out_remat.depth1_remats;
@@ -5091,7 +5116,7 @@ bool remat_compact_dag_to_48(
             wopts.max_recomputations = rem_r;
             wopts.time_budget_ms = 280.0;
             wopts.seed = ++local_seed;
-            auto wsr = reg_sched::schedule_fixed_dag(spec, wfd, wopts);
+            auto wsr = capture_wide(reg_sched::schedule_fixed_dag(spec, wfd, wopts));
             if (accept_sched(wsr, wsr.num_recomputations, "stage3")) return true;
         }
     }
@@ -5119,7 +5144,7 @@ bool remat_compact_dag_to_48(
             wopts.max_recomputations = rem_r;
             wopts.time_budget_ms = budget_ms;
             wopts.seed = ++local_seed;
-            auto wsr = reg_sched::schedule_fixed_dag(spec, wfd, wopts);
+            auto wsr = capture_wide(reg_sched::schedule_fixed_dag(spec, wfd, wopts));
             if (accept_sched(wsr, wsr.num_recomputations, "stage4a")) {
                 out_remat.stage4a_succeeded = true;
                 return true;
@@ -5403,7 +5428,7 @@ bool remat_compact_dag_to_48(
                 reg_sched::ScheduleOptions copts = opts0;
                 copts.time_budget_ms = warm_fast_mode ? 15.0 : 30.0;
                 copts.seed = ++local_seed;
-                auto csr = reg_sched::schedule_fixed_dag(spec, cfd, copts);
+                auto csr = capture_wide(reg_sched::schedule_fixed_dag(spec, cfd, copts));
                 if (accept_sched(csr, 0, "stage4a")) {
                     out_remat.stage4a_remats += 1;
                     out_remat.stage4a_cone_ops += cc.cone_sz;
@@ -5502,7 +5527,7 @@ bool remat_compact_dag_to_48(
                 fopts.max_recomputations = rem_r;
                 fopts.time_budget_ms = 600.0;
                 fopts.seed = ++local_seed;
-                auto fsr = reg_sched::schedule_value_set(spec, vset, fopts);
+                auto fsr = capture_wide(reg_sched::schedule_value_set(spec, vset, fopts));
                 if (accept_sched(fsr, fsr.num_recomputations, "stage4a")) {
                     out_remat.stage4a_succeeded = true;
                     return true;

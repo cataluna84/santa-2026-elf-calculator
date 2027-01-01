@@ -28,20 +28,21 @@ Built with **C++20**, **CUDA (`sm_75`)**, **Python (OR-Tools CP-SAT, NumPy, SciP
 | Wave 23 (`Beam-MITM GPU` Multi-Step Backward Peel + Full-`D2` Stream) | 138,669 | 5.155 | 0.0930× | — | Zero-truncation `D2` Bloom, 6-op backward peel beam, 100% `D2` streaming & 2-target `pair_ripout` (`-6` ops on 60b pilot) |
 | Waves 24–28 (`StampPool-GPU`, `Struct-Decompose-v2`, `Hcub-SLP`, `Lab Constructive/Algebraic`, `TrunkSA v2/v3`) | 138,648 | 5.154 | 0.0930× | — | Disjoint cold `Chokudai Beam + TrunkSA` breakthrough on `<=25b` (`-12` ops), `Hcub-SLP` (`-5`, `pk48` 14→13), verified live on Kaggle LB ref `60276428` |
 | Later clean-room waves (start of the next stage) | 135,665 | 5.043 | 0.0910× | — | Local verifier only |
-| `Relwalk` + `Pebble-Sched` + `Early-Hub LNS` | **134,492** | **4.999** | **0.0902×** | — | Always-valid local search (`-1,006`) and scheduling with recomputation (`-153`); local verifier only, not submitted ([report](docs/reports/cleanroom_relwalk_pebble_134492.md)) |
+| `Relwalk` + `Pebble-Sched` + `Early-Hub LNS` | 134,492 | 4.999 | 0.0902× | — | Always-valid local search (`-1,006`) and scheduling with recomputation (`-153`); local verifier only ([report](docs/reports/cleanroom_relwalk_pebble_134492.md)) |
+| `RegBeam v6.4` Wide Rescue + `SOS-Drag` + `Cleanroom-GCG` + `Helper-Slide` | **134,223** | **4.989** | **0.0901×** | — | Wide-schedule rescue (`-244`), exact sliding-window SOS-DP + Rawat rotation / Briggs remat (`-4`), value-set annealer with union-cooling & CF injection (`-20`), helper substitution + target-write slide (`-1`); verified live on Kaggle LB ref `60812082` |
 
-**Total Reduction:** **`-1,355,887` ops (`-91.0%`)** vs official sample baseline and **`-42,597` ops (`-24.1%`)** vs Clean-Room Baseline #1. The `134,492` clean-room set passed `src/verifier.py` locally and was not submitted. The earlier clean-room submission scored `138,648` (ref `60276428`). A separate submission from a public notebook scored `123,525` on Kaggle. It is not part of the clean-room results.
+**Total Reduction:** **`-1,356,156` ops (`-91.0%`)** vs official sample baseline and **`-42,866` ops (`-24.2%`)** vs Clean-Room Baseline #1. The `134,223` clean-room set passed `src/verifier.py` locally (`1,000/1,000` valid, `26,902` targets, `0` errors, `pk48 = 83`) and is verified live on the Kaggle leaderboard (ref `60812082`, improving on the earlier `138,648` clean-room submission ref `60276428`). A separate submission from a public notebook scored `123,525` on Kaggle. It is not part of the clean-room results.
 
-### Per-Family Breakdown at Clean-Room Head (`134,492` ops)
+### Per-Family Breakdown at Clean-Room Head (`134,223` ops)
 
 | Puzzle Family | Puzzles | Targets | Total Ops | Ops / Target | Peak-48 Count | Latest Improving Solvers |
 |---|---:|---:|---:|---:|---:|---|
 | `tiny` | 16 | 45 | 57 | 1.267 | 0 | Exact BFS / `Constructor` |
-| `multiplicative` | 229 | 6,058 | 20,225 | 3.339 | 0 | `Relwalk` |
-| `shared` | 281 | 7,585 | 27,460 | 3.620 | 0 | `Relwalk` |
-| `mixed` | 232 | 6,405 | 38,396 | 5.995 | 11 | `Relwalk` |
-| `independent` | 242 | 6,809 | 48,354 | 7.101 | 60 | `Pebble-Sched` |
-| **Total (`scored`)** | **1,000** | **26,902** | **134,492** | **4.999** | **71** | **All 1,000/1,000 strictly valid (`max_len=301/4096`)** |
+| `multiplicative` | 229 | 6,058 | 20,216 | 3.337 | 0 | `Relwalk`, `Cleanroom-GCG` |
+| `shared` | 281 | 7,585 | 27,444 | 3.618 | 0 | `Relwalk`, `Cleanroom-GCG` |
+| `mixed` | 232 | 6,405 | 38,377 | 5.992 | 12 | `RegBeam v6.4`, `Pebble-Sched` |
+| `independent` | 242 | 6,809 | 48,129 | 7.068 | 71 | `RegBeam v6.4`, `Pebble-Sched`, `SOS-Drag`, `Cleanroom-GCG`, `Helper-Slide` |
+| **Total (`scored`)** | **1,000** | **26,902** | **134,223** | **4.989** | **83** | **All 1,000/1,000 strictly valid (`max_len=301/4096`)** |
 
 ---
 
@@ -90,7 +91,11 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete technical deep
 | **StructInv (Exact Generator-Inversion)** | `cpp/struct_inv/` | C++20 / OpenMP | First-principles latent atom + binary/NAF-prefix chain + target-Steiner compiler (`shared`), smooth-factor vector-chain + exact-div (`mult`), and bounded-slack `Warm-Hub-Inject` (`-308` ops at `0.0h` GPU) |
 | **Triwalk v9 / v10 & MinPeakSched** | `cpp/triwalk_v9/`, `cpp/triwalk_v10/`, `cpp/min_peak_sched/` | C++20 / OpenMP | Soft-cap register rescue (`Triwalk v9`), pair collapse (`v10`), and standalone multi-heuristic minimum-peak register scheduler (`MinPeakSched`, cutting `pk48` from `53 -> 11`) |
 | **Relwalk** | `cpp/relwalk/` | C++20 / OpenMP | Local search over the set of computed values that keeps a valid program at every step, with grow-and-shrink heat cycles (`-1,006` ops, [report](docs/reports/cleanroom_relwalk_pebble_134492.md)) |
-| **Pebble-Sched** | `cpp/pebble_sched/` | C++20 / OpenMP | 48-register scheduler that anneals instruction order, recipes and recomputation together (`-153` ops, [report](docs/reports/cleanroom_relwalk_pebble_134492.md#pebble_sched-scheduling-with-recomputation)) |
+| **Pebble-Sched** | `cpp/pebble_sched/` | C++20 / OpenMP | 48-register scheduler annealing instruction order, recipes, chain regrouping, and recomputation together with optional `PEBBLE_MODE` (`reorder`/`recompute`/`regroup`) and speculative liveness boundary self-test ([report](docs/reports/cleanroom_relwalk_pebble_134492.md#pebble_sched-scheduling-with-recomputation)) |
+| **RegBeam v6.4 GPU** | `cuda/regbeam_v6_4_gpu/` | CUDA C++20 (`sm_75`) | Register-aware GPU beam search with optional wide-schedule capture (`WIDE_PATH`/`HEAD_LENGTH`) for downstream 48-register compaction rescue |
+| **SOS-Drag Scheduler** | `cpp/scheduler/sos_drag_sched.hpp`, `cpp/scheduler/sos_drag_cli.cpp` | C++20 / pthreads | Three-stage 48-register scheduler: Stage A subcone-dragging SA, Stage B peak-first exact $O(w \cdot 2^w)$ sliding-window SOS-DP ($w \le 15$), and Stage C Rawat associative tree rotation + Briggs 1-op rematerialization (`7/7` unit & adversarial tests) |
+| **Cleanroom-GCG** | `cpp/cleanroom_gcg/` | C++20 / OpenMP | Clean-room grand-canonical value-set annealer with continued-fraction latent-base injection, quotient-remainder MFFC collapse, and 2-lineage union-cooling recombination (`5/5` built-in self-tests) |
+| **Helper-Slide Scheduler** | `cuda/slide_sched/` | CUDA C++17 (`sm_75`) / Python | Duplicate-value deletion, exhaustive single-helper arithmetic substitution, and GPU/CPU exact single-instruction slide pressure evaluation across residual peak bottlenecks |
 | **Early-Hub Tail LNS** | `cpp/early_hub_tail_lns/` | C++20 | Rebuilds a connected cluster of targets around retained hubs (`-3` ops) |
 | **Wave 19–22 Diagnostic & Research Prototypes** | `cpp/struct_solver_v6/`, `cpp/cf_pairhub/`, `cpp/horner_mitm/`, `cpp/dag_sa_lns/`, `cpp/d3_rolling_synth/`, `cpp/d3_warm_collapse/`, `cpp/joint_beam_synth/`, `cpp/struct_lns_v2/`, `cuda/cosynth_gpu/` | C++20 / CUDA | Matched causal ablation prototypes (Non-Monotone Whole-DAG SA + Cone LNS, `D3` Rolling/Warm Collapse, Joint Beam, `Struct-LNS v2`, `CoSynth-GPU`) — all ASan+UBSan / GPU unit-tested |
 | **W&B Telemetry** | `src/wandb_logger.py` | Python / W&B | Automatic `.env` loading, zero secret leakage, auto-disabled during unit tests, wired across eval/store/CP-SAT (`15/15` Python tests passing) |
@@ -112,6 +117,7 @@ make -C cpp/bigbank test
 make -C cpp/d3mitm test
 make -C cpp/triwalk clean all test
 make -C cpp/relwalk all test
+make -C cpp/cleanroom_gcg all test
 ```
 
 ### 2. Build & Run the CUDA D2 v6 GPU Test Suite (`13,916` Checks)
