@@ -1,6 +1,6 @@
 // u2_d2_hash.cu -- RTX 2070 sm_75 NVRTC Unit 2 (2 entries, <=7.5 KiB)
 // Exact open-addressed 64-bit VRAM hash table (HT_SIZE = 2^23 = 8,388,608, 128 MiB).
-// Synchronized phase order (K -> D1 -> D1 op K -> D1 op D1) with chunked work_offset/work_n
+// Synchronized phase order (K -> D1 -> D1 op K -> D1 diag -> D1 off-diag) with chunked work_offset/work_n
 // guarantees race-free minimum-cost insertion via 0->val atomicCAS within <=30ms dispatches.
 
 typedef unsigned long long u64;
@@ -66,7 +66,8 @@ extern "C" __global__ void k_d2_clear(u64* __restrict__ ht_key, u32 n_slots) {
 // mode 0: insert K (cost 0, kind 0)
 // mode 1: insert D1 (cost 1, kind 1) and compact unique D1 indices into uniq_d1_idx
 // mode 2: insert D1[0..d1_len) op K[0..K_len) (cost 2, kind 2 or 3)
-// mode 3: insert D1[0..pair_cap) op D1[0..pair_cap) (cost 2, kind 4)
+// mode 3: insert diagonal D1[i] op D1[i] for i in [0..pair_cap) (cost 2, kind 4)
+// mode 4: insert off-diagonal D1[i] op D1[j] for 0 <= i < j < pair_cap (cost 3, kind 4)
 extern "C" __global__ void k_d2_insert(
     const u64* __restrict__ K,
     u32 K_len,
@@ -137,34 +138,46 @@ extern "C" __global__ void k_d2_insert(
 
     if (mode == 3U) {
         u32 P = (d1_len < pair_cap) ? d1_len : pair_cap;
-        u32 total = (P * (P + 1U)) >> 1;
+        if (tid >= P) return;
+        u64 a = d1_vals[tid];
+        if (a == 0ULL || a > value_limit) return;
+        u32 ins = 0U;
+        if (a <= value_limit - a)
+            ins += (u32)ht_try_insert(a + a, pack_meta(2U, 0U, tid, tid, 4U), ht_key, ht_meta);
+        if (a > 1ULL && a <= (value_limit / a))
+            ins += (u32)ht_try_insert(a * a, pack_meta(2U, 2U, tid, tid, 4U), ht_key, ht_meta);
+        if (ins) atomicAdd(out_count, ins);
+        return;
+    }
+
+    if (mode == 4U) {
+        u32 P = (d1_len < pair_cap) ? d1_len : pair_cap;
+        if (P < 2U) return;
+        u32 total = (P * (P - 1U)) >> 1;
         if (tid >= total) return;
         u32 i = 0U;
         u32 rem = tid;
-        while (rem >= (P - i)) {
-            rem -= (P - i);
+        while (rem >= (P - 1U - i)) {
+            rem -= (P - 1U - i);
             i++;
         }
-        u32 j = i + rem;
+        u32 j = i + 1U + rem;
         u64 a = d1_vals[i];
         u64 b = d1_vals[j];
         if (a == 0ULL || b == 0ULL || a > value_limit || b > value_limit) return;
         u32 ins = 0U;
-        u32 c4 = (i == j) ? 2U : 3U;
         if (b <= value_limit - a)
-            ins += (u32)ht_try_insert(a + b, pack_meta(c4, 0U, i, j, 4U), ht_key, ht_meta);
+            ins += (u32)ht_try_insert(a + b, pack_meta(3U, 0U, i, j, 4U), ht_key, ht_meta);
         if (a > b)
-            ins += (u32)ht_try_insert(a - b, pack_meta(c4, 1U, i, j, 4U), ht_key, ht_meta);
+            ins += (u32)ht_try_insert(a - b, pack_meta(3U, 1U, i, j, 4U), ht_key, ht_meta);
         else if (b > a)
-            ins += (u32)ht_try_insert(b - a, pack_meta(c4, 1U, j, i, 4U), ht_key, ht_meta);
+            ins += (u32)ht_try_insert(b - a, pack_meta(3U, 1U, j, i, 4U), ht_key, ht_meta);
         if (a > 1ULL && b > 1ULL && b <= (value_limit / a))
-            ins += (u32)ht_try_insert(a * b, pack_meta(c4, 2U, i, j, 4U), ht_key, ht_meta);
-        if (i != j) {
-            if (b > 1ULL && a >= b && (a % b) == 0ULL)
-                ins += (u32)ht_try_insert(a / b, pack_meta(c4, 3U, i, j, 4U), ht_key, ht_meta);
-            if (a > 1ULL && b >= a && (b % a) == 0ULL)
-                ins += (u32)ht_try_insert(b / a, pack_meta(c4, 3U, j, i, 4U), ht_key, ht_meta);
-        }
+            ins += (u32)ht_try_insert(a * b, pack_meta(3U, 2U, i, j, 4U), ht_key, ht_meta);
+        if (b > 1ULL && a >= b && (a % b) == 0ULL)
+            ins += (u32)ht_try_insert(a / b, pack_meta(3U, 3U, i, j, 4U), ht_key, ht_meta);
+        if (a > 1ULL && b >= a && (b % a) == 0ULL)
+            ins += (u32)ht_try_insert(b / a, pack_meta(3U, 3U, j, i, 4U), ht_key, ht_meta);
         if (ins) atomicAdd(out_count, ins);
     }
 }

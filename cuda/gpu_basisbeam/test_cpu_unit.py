@@ -28,10 +28,16 @@ from nvrtc_runtime import (
     validate_kernel_dir,
 )
 from reg_sched import recombine_programs, reschedule_program
+import numpy as np
 from basisbeam_driver import (
     BeamConfig,
     COST_INF,
     CpuKernelBackend,
+    SENTINEL_U64,
+    _commit_steps_to_state,
+    _decode_ht_meta,
+    _solve_gpu_d2_mitm_seed,
+    build_semi_cold_seed,
     hash64_slot,
     pack_meta,
     run_basisbeam_puzzle,
@@ -308,6 +314,156 @@ def test_6_end_to_end_cold_and_semicold_driver() -> None:
     assert vr_s.valid and vr_s.peak_live_regs <= 48
 
 
+def test_7_d2_hash_diagonal_cost2_beats_offdiag_cost3() -> None:
+    cpu = CpuKernelBackend(ht_bits=12)
+    K = [2, 3]
+    d1v, d1m = cpu.expand_d1(K, 10000)
+    uv, um = cpu.build_d2_hash(K, d1v, d1m, 10000, pair_cap=32, build_d2=True)
+    # 36 is reachable as 6*6 (cost 2, diagonal D1*D1) and 4*9 (cost 3, off-diagonal D1*D1).
+    cost36, meta36 = cpu.ht_lookup(36)
+    assert cost36 == 2, f"Expected cost 2 for 36=6*6, got cost={cost36}"
+    steps = _decode_ht_meta(36, meta36, K, np.array(uv, dtype=np.uint64), np.array(um, dtype=np.uint64))
+    assert steps is not None and len(steps) == 2, f"Expected 2-op witness for 36, got {steps}"
+
+
+def test_8_recombine_fibonacci_dag_is_polynomial() -> None:
+    # 40-step Fibonacci addition DAG with heavy shared ancestry: would take ~2^40 without memoization.
+    prog_a: list[list] = []
+    vals = [1, 2]
+    for step in range(40):
+        a_idx, b_idx = step, step + 1
+        d_idx = step + 2
+        prog_a.append(["+", a_idx, b_idx, d_idx])
+        vals.append(vals[a_idx] + vals[b_idx])
+    target = vals[-1]
+    puz = Puzzle(
+        id="syn_fib",
+        starting_values=(1, 2),
+        targets=(target,),
+        value_limit=10**18,
+        registers=48,
+    )
+    t0 = time.perf_counter()
+    res = recombine_programs(
+        puz.starting_values, puz.targets, [prog_a, prog_a], puz.value_limit,
+        reg_cap=48, max_vregs=64, seed=11,
+    )
+    dt = time.perf_counter() - t0
+    assert dt < 1.0, f"Fibonacci DAG recombination took too long: {dt:.2f}s"
+    assert res.feasible and res.length == 40, f"Unexpected recombine result: {res}"
+    vr = verify_program(puz, res.program)
+    assert vr.valid and vr.length == 40
+
+    # Mutual cycle in combined recipe pool (A->B in prog1, B->A in prog2) must still find acyclic cover.
+    puz_cyc = Puzzle(
+        id="syn_cyc",
+        starting_values=(2, 3),
+        targets=(10, 12),
+        value_limit=1000,
+        registers=48,
+    )
+    # prog1: 5=2+3, 10=5+5, 12=10+2 (12 depends on 10)
+    prog1 = [["+", 0, 1, 2], ["+", 2, 2, 3], ["+", 3, 0, 4]]
+    # prog2: 6=2*3, 12=6+6, 10=12-2 (10 depends on 12)
+    prog2 = [["*", 0, 1, 2], ["+", 2, 2, 3], ["-", 3, 0, 4]]
+    rc_cyc = recombine_programs(
+        puz_cyc.starting_values, puz_cyc.targets, [prog1, prog2], puz_cyc.value_limit,
+        reg_cap=48, seed=13,
+    )
+    assert rc_cyc.feasible and rc_cyc.length <= 3, f"Cyclic pool recombination failed: {rc_cyc}"
+    assert verify_program(puz_cyc, rc_cyc.program).valid
+
+
+def test_9_semi_cold_remaps_skipped_register_gaps() -> None:
+    # Reproduces the skipped-register gap case: parent writes its 3-step chain to register 47.
+    puz = Puzzle(
+        id="syn_gap",
+        starting_values=(2, 3),
+        targets=(11, 22),
+        value_limit=10000,
+        registers=48,
+    )
+    parent = [
+        ["+", 0, 1, 47],   # 5 in r47
+        ["+", 47, 0, 47],  # 7 in r47
+        ["+", 47, 0, 47],  # 9 in r47
+        ["+", 47, 0, 47],  # 11 in r47 (target)
+        ["+", 47, 47, 47], # 22 in r47 (target)
+        ["+", 0, 0, 2],
+        ["+", 2, 0, 2],
+        ["+", 2, 0, 2],
+        ["+", 2, 0, 2],
+        ["+", 2, 0, 2],
+    ]
+    assert verify_program(puz, parent).valid
+    st, _ = build_semi_cold_seed(puz, parent, keep_frac=0.30)
+    # Retained prefix has 3 ops writing to a single remapped slot (r2), so K is compact [2, 3, 9].
+    assert st.K == [2, 3, 9], f"Expected compact K=[2, 3, 9], got {st.K}"
+    assert len(st.prog) == 3
+    nxt = _commit_steps_to_state(st, [("+", 9, 2, 11), ("+", 11, 11, 22)], puz, v_cap=48)
+    assert nxt is not None
+    vr = verify_program(puz, nxt.prog)
+    assert vr.valid, f"Committed semi-cold program invalid: {vr.error}"
+    sr = reschedule_program(puz.starting_values, puz.targets, nxt.prog, puz.value_limit, reg_cap=48)
+    assert sr.feasible and verify_program(puz, sr.program).valid
+
+
+def test_10_gpu_d2_mitm_honors_enable_mt_sum_ablation() -> None:
+    # Exercise _solve_gpu_d2_mitm_seed through a CPU adapter matching GpuKernelBackend's interface.
+    class _CpuD2Adapter:
+        def __init__(self) -> None:
+            self.cpu = CpuKernelBackend(ht_bits=14)
+            self.last_d1_vals = np.zeros(0, dtype=np.uint64)
+            self.last_d1_meta = np.zeros(0, dtype=np.uint64)
+
+        def build_gpu_d2(self, K, VL, d1_pair_cap):
+            d1v, d1m = self.cpu.expand_d1(K, VL)
+            uv, um = self.cpu.build_d2_hash(K, d1v, d1m, VL, pair_cap=d1_pair_cap, build_d2=True)
+            self.last_d1_vals = np.array(uv, dtype=np.uint64)
+            self.last_d1_meta = np.array(um, dtype=np.uint64)
+            return len(uv)
+
+        def batch_lookup_ht(self, queries):
+            out = np.full(len(queries), SENTINEL_U64, dtype=np.uint64)
+            for idx, q in enumerate(queries):
+                c, m = self.cpu.ht_lookup(int(q))
+                if c <= 3:
+                    out[idx] = np.uint64(m)
+            return out
+
+    # Target 19 requires 2 ops from [2, 3] (e.g. 2*3=6, 6*3=18? wait: 2+3=5, 5*3=15 -> 3 ops; or 3*3=9, 9+9=18 -> 3 ops),
+    # while target 60 = 20*3? Let's pick [2, 3] with targets (29, 9):
+    # uncov sorted ascending is [9, 29] -> wait, we want smaller target harder than larger target!
+    # Pick K=[2, 7]: targets (19, 49).
+    # Sorted ascending: uncov[0]=19 (needs 2 ops: 7+7=14? no 14+2=16; 7+2=9, 9+9=18, ... 19 needs 3 ops),
+    # while uncov[1]=49 = 7*7 (1 op directly in D1!).
+    puz = Puzzle(
+        id="syn_mt_ablation",
+        starting_values=(2, 7),
+        targets=(19, 49),
+        value_limit=100000,
+        registers=48,
+    )
+    ad = _CpuD2Adapter()
+    st_mt = _solve_gpu_d2_mitm_seed(
+        puz, ad, init_K=[2, 7], init_prog=[], v_cap=48, d1_pair_cap=32,
+        seed_variant=0, enable_mt_sum=True, enable_div_lift=False,
+        deadline=time.perf_counter() + 5.0, best_len_bound=None,
+    )
+    st_solo = _solve_gpu_d2_mitm_seed(
+        puz, ad, init_K=[2, 7], init_prog=[], v_cap=48, d1_pair_cap=32,
+        seed_variant=0, enable_mt_sum=False, enable_div_lift=False,
+        deadline=time.perf_counter() + 5.0, best_len_bound=None,
+    )
+    assert st_mt is not None and st_solo is not None
+    assert verify_program(puz, st_mt.prog).valid
+    assert verify_program(puz, st_solo.prog).valid
+    # Multi-target mode immediately picks the 1-op target 49=7*7 on its first instruction,
+    # whereas solo_control must synthesize the first target (19) before touching 49.
+    assert st_mt.prog[0][:3] == ["*", 1, 1], f"Expected mt_nodiv to hit 49=7*7 first, got {st_mt.prog[:2]}"
+    assert st_solo.prog[0][:3] != ["*", 1, 1], f"Expected solo_control to work on 19 first, got {st_solo.prog[:2]}"
+
+
 def main() -> int:
     t0 = time.perf_counter()
     tests = [
@@ -317,6 +473,10 @@ def main() -> int:
         test_4_multitarget_qr_overshoot_bilinear_divlift,
         test_5_transient_targets_scheduler_remat_and_recombine,
         test_6_end_to_end_cold_and_semicold_driver,
+        test_7_d2_hash_diagonal_cost2_beats_offdiag_cost3,
+        test_8_recombine_fibonacci_dag_is_polynomial,
+        test_9_semi_cold_remaps_skipped_register_gaps,
+        test_10_gpu_d2_mitm_honors_enable_mt_sum_ablation,
     ]
     for fn in tests:
         ts = time.perf_counter()

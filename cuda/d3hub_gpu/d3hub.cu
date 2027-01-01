@@ -1038,6 +1038,7 @@ static int rebuild(Ctx &C, const Sol &parent, const std::vector<u64> &destroy, i
 // Groups whose removal frees more ops than fresh closures are expected to cost. The best
 // singles are visited first, in order; later calls grow noisy groups around a random seed.
 static std::vector<u64> excess_group(Ctx &C, const Sol &s, const std::vector<u64> &tg, int kmin, int kmax, bool scan) {
+  if (tg.empty()) return {};
   typedef std::bitset<256> M;
   const int N = (int)s.nodes.size(), nT = std::min<int>(256, (int)tg.size());
   std::unordered_map<u64, int> vm;
@@ -1080,6 +1081,7 @@ static std::vector<u64> pick_destroy(Ctx &C, const Sol &s, int kmin, int kmax) {
   std::vector<u64> tg;
   for (u64 t : pz.targets) if (!sv.count(t) && vm.count(t)) tg.push_back(t);
   std::sort(tg.begin(), tg.end()); tg.erase(std::unique(tg.begin(), tg.end()), tg.end());
+  if (tg.empty()) return {};
   int K = kmin + (int)(C.rng() % (u64)(kmax - kmin + 1));
   K = std::min<int>(K, (int)tg.size());
   std::vector<u64> out;
@@ -1242,7 +1244,17 @@ int main(int argc, char **argv) {
   std::unordered_set<u64> seen{sol_hash(s0)};
   std::vector<double> trace;
   auto save_best = [&] { if (!out_prog.empty()) { std::ofstream f(out_prog); f << pz.id << "\n" << prog_str(best_prog) << "\n"; } };
-  while (now_s() - t0 < secs && C.st.iters < maxiters) {
+  bool has_eligible_target = false;
+  {
+    std::unordered_set<u64> sv(pz.starts.begin(), pz.starts.end());
+    for (u64 t : pz.targets) if (!sv.count(t)) { has_eligible_target = true; break; }
+  }
+  if (!has_eligible_target) {
+    if (init_len > 0 && replay(pz, {}, &err)) {
+      best_prog.clear(); best_len = 0; best_peak = (int)pz.starts.size(); save_best();
+    }
+  }
+  while (has_eligible_target && now_s() - t0 < secs && C.st.iters < maxiters) {
     C.st.iters++;
     int pi;
     if (C.rng() % 2 == 0) {
