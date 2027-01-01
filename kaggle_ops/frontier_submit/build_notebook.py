@@ -44,10 +44,14 @@ for f in sorted(glob.glob(INPUT + "/**/*.csv", recursive=True)):
         if next(rd) != ["id", "program"]:
             continue
         n = 0
-        for pid, text in rd:
-            if pid not in P:
+        for row in rd:
+            if len(row) != 2 or row[0] not in P or len(row[1].encode()) > 131072:
                 continue
-            L = replay(pid, json.loads(text))
+            pid, text = row
+            try:
+                L = replay(pid, json.loads(text))
+            except ValueError:
+                continue
             if L is not None and (pid not in best or L < len(json.loads(best[pid]))):
                 best[pid], src[pid] = text, f
                 n += 1
