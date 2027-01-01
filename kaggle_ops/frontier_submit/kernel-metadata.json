@@ -1,0 +1,15 @@
+{
+  "id": "cataluna84/santa-2026-verified-frontier-merge",
+  "title": "Santa 2026 Verified Frontier Merge",
+  "code_file": "frontier-merge.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": true,
+  "enable_gpu": false,
+  "enable_tpu": false,
+  "enable_internet": false,
+  "dataset_sources": [],
+  "competition_sources": ["santa-2026"],
+  "kernel_sources": ["ozertuu/santa-2026-public-frontier-lb-123-242"],
+  "model_sources": []
+}
