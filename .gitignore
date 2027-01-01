@@ -39,6 +39,8 @@ cpp/d3mitm/d3mitm
 cpp/d3mitm/test_d3mitm
 cpp/scheduler/reg_sched_cli
 cpp/scheduler/test_reg_sched
+cpp/scheduler/sos_drag_cli
+cpp/scheduler/test_sos_drag
 *_asan
 cpp/struct_solver/struct_solver
 cpp/struct_solver/test_struct_v3
@@ -119,6 +121,9 @@ cpp/relwalk/relwalk
 cpp/relwalk/test_relwalk
 cpp/pebble_sched/pebble_sched
 cpp/early_hub_tail_lns/early_hub_tail_lns
+cpp/cleanroom_gcg/cleanroom_gcg
+cuda/slide_sched/slides_gpu
+cuda/slide_sched/slides_cpu
 cpp/trunk_sa_v2/trunk_sa_v2
 cpp/trunk_sa_v2/test_trunk_sa_v2
 cpp/trunk_sa_v3/trunk_sa_v3

@@ -101,7 +101,7 @@ struct Search {
   std::vector<u64> val; std::vector<uint8_t> isS, isT;
   std::vector<std::vector<std::pair<int16_t, int16_t>>> rec;
   std::unordered_map<u64, int> id;
-  bool fresh = false; It fy{}, fu{}; bool rotate = true; long rot = 0;
+  bool fresh = false; It fy{}, fu{}; bool reorder = false; bool rotate = true; long rot = 0;
   double w[MAXV + 1];
   int cap = 0; double lenPen = 3; bool hardCap = false;
   Search(const Model& mo, u64 seed) : M(mo), rng{seed}, R(mo.J.R), n((int)mo.val.size()), val(mo.val), isS(mo.isS), isT(mo.isT), rec(mo.rec) {
@@ -299,7 +299,7 @@ struct Search {
       cm = m; std::memcpy(c, s, sizeof(It) * m);
       const int r = rng.below(100);
       if (r < 12 && rotate) { if (!rotateMove()) continue; }
-      else if (r < 55) slide(rng.below(4) ? rng.below(cm) : std::clamp(hot() + rng.below(31) - 15, 0, cm - 1));
+      else if (r < 55 || (reorder && r < 84)) slide(rng.below(4) ? rng.below(cm) : std::clamp(hot() + rng.below(31) - 15, 0, cm - 1));
       else if (r < 70) {
         const int p = rng.below(cm);
         const auto& q = rec[c[p].v];
@@ -358,6 +358,26 @@ static bool check(const Job& J, const std::vector<Ins>& p) {
 }
 
 int main(int argc, char** argv) {
+  if (argc == 2 && std::string(argv[1]) == "--test-live-boundary") {
+    Job j;
+    Model model(j);
+    Search x(model, 1);
+    x.n = MAXV;
+    std::fill(x.isS.begin(), x.isS.end(), 1);
+    // Reverse scan of a speculative candidate before operand validity is established.
+    for (int t = 0; t < x.n / 2; ++t) x.s[t] = {0, int16_t(2 * t), int16_t(2 * t + 1)};
+    int overflow = 0;
+    x.cap = x.n / 2;
+    double score = x.eval(x.s, x.cap, x.lv, overflow);
+    double expected = x.w[x.n];
+    for (int l = 1; l < x.n; l += 2) expected += x.w[l];
+    if (x.lv[0] != x.n - 1 || !std::isfinite(score) || std::abs(score - expected) > 1e-4 ||
+        x.w[x.n] < 1 || x.w[x.n] <= x.w[x.n - 1] || overflow <= 0) {
+      return 1;
+    }
+    std::printf("boundary cnt=%d l=%d score=%.3f\n", x.n, x.lv[0], score);
+    return 0;
+  }
   if (argc < 6) { std::fprintf(stderr, "usage: pebble_sched SECONDS THREADS SEED OUTDIR JOB...\n"); return 2; }
   const double secs = std::atof(argv[1]);
   const int threads = std::atoi(argv[2]);
@@ -374,10 +394,21 @@ int main(int argc, char** argv) {
     size_t nrec = 0; for (auto& r : M.rec) nrec += r.size();
     const double t0 = now(), hard = t0 + secs;
     int have = J.head;
-    S->rotate = !std::getenv("PEBBLE_NOROT");
+    const char* mode_env = std::getenv("PEBBLE_MODE");
+    const std::string mode = mode_env ? std::string(mode_env) : std::string();
+    S->reorder = (mode == "reorder");
+    if (!mode.empty()) {
+      S->rotate = (mode == "regroup");
+      if (mode == "recompute") {
+        for (auto& a : S->rec) a.clear();
+        for (It q : M.init) S->rec[q.v].emplace_back(q.a, q.b);
+      }
+    } else {
+      S->rotate = !std::getenv("PEBBLE_NOROT");
+    }
     if (const char* e = std::getenv("PEBBLE_LENPEN")) S->lenPen = std::atof(e);
     S->m = (int)M.init.size(); std::copy(M.init.begin(), M.init.end(), S->s);
-    S->clean(S->s, S->m);
+    if (!S->reorder) S->clean(S->s, S->m);
     long its = 0; int rounds = 0; double tbest = 0; double leg = secs / 6;
     int over = 0;
     int minover = 1 << 30;
@@ -389,7 +420,7 @@ int main(int argc, char** argv) {
     // Every target is a starting value; the search moves need at least one instruction.
     if (S->m == 0 && have > 0) save({});
     while (S->m > 0 && now() < hard && have > 1) {
-      S->cap = have - 1;
+      S->cap = S->reorder ? S->m : have - 1;
       // Hard cap while a recomputation can be dropped; otherwise carry one extra op at a price.
       S->hardCap = false;
       while (S->m > S->cap) {
@@ -403,11 +434,12 @@ int main(int argc, char** argv) {
       const bool win = S->anneal(rounds % 2 ? 1.5 : 0.7, 0.08, std::max(1.0, std::min(leg, hard - now())), hard, its);
       S->eval(S->s, S->m, S->lv, over); minover = std::min(minover, over);
       if (!win) continue;
-      S->clean(S->s, S->m);
+      if (!S->reorder) S->clean(S->s, S->m);
       std::vector<Ins> p;
       if (!S->emit(p) || !check(J, p) || (int)p.size() >= have) { std::fprintf(stderr, "%s emit/check failed m=%d\n", J.id.c_str(), S->m); break; }
       save(p);
       minover = 1 << 30;
+      if (S->reorder) break;
     }
     std::lock_guard<std::mutex> g(mu);
     std::printf("{\"id\":\"%s\",\"head\":%d,\"distinct\":%d,\"best\":%d,\"recipes\":%zu,\"tbest\":%.1f,\"rounds\":%d,\"mits\":%.1f,\"minover\":%d,\"rot\":%ld,\"wall\":%.1f}\n", J.id.c_str(), J.head, M.distinct, have, nrec, tbest, rounds, its / 1e6, minover, S->rot, now() - t0);
