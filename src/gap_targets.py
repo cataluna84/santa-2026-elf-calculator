@@ -52,6 +52,9 @@ def main(argv: list[str] | None = None) -> int:
     rows = gap_targets(submission_lengths(a.submission), [published_lengths(p) for p in a.lengths])
     if a.json:
         Path(a.json).write_text(json.dumps(rows, indent=1))
+    if a.ids_only and not rows:
+        print("no puzzle has a shorter published length", file=sys.stderr)
+        return 1
     if a.ids_only:
         print(",".join(r["id"] for r in rows))
     else:

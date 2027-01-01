@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from src.gap_targets import gap_targets, published_lengths, submission_lengths
+from src.gap_targets import gap_targets, main, published_lengths, submission_lengths
 
 
 class GapTargetsTest(unittest.TestCase):
@@ -25,6 +25,13 @@ class GapTargetsTest(unittest.TestCase):
             self.assertEqual(submission_lengths(sub), {"x": 3})
             rows = gap_targets(submission_lengths(sub), [published_lengths(l1), published_lengths(l2)])
             self.assertEqual(rows[0]["gap"], 2)
+
+    def test_ids_only_fails_when_no_gap(self):
+        with tempfile.TemporaryDirectory() as d:
+            sub, l1 = Path(d, "s.csv"), Path(d, "l.csv")
+            sub.write_text('id,program\nx,"[[""+"",0,1,2]]"\n')
+            l1.write_text("id,length\nx,1\n")
+            self.assertEqual(main(["--submission", str(sub), "--lengths", str(l1), "--ids-only"]), 1)
 
 
 if __name__ == "__main__":
