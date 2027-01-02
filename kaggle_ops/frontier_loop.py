@@ -64,6 +64,9 @@ class Store:
             self.lens = {}
             self.state = {"changed": {}, "reheated": {}}
             self.offer(seed_base, "seed")
+            missing = sorted(set(self.puzzles) - set(self.base))
+            if missing:
+                sys.exit(f"--seed-base lacks a valid program for {len(missing)} puzzles, e.g. {missing[:5]}")
             self.state = {"changed": {}, "reheated": {}}
             write_programs(self.base_path, self.base)
         self.base = read_programs(self.base_path)
