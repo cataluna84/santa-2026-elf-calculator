@@ -2839,11 +2839,18 @@ struct GpuD2Oracle::Impl {
         // Clamp Bloom size cleanly to leave >= 768 MiB headroom for tables/context (zero OOM on 2070 & T4!)
         // Bloom staging is preallocated from the exact per-build key bound (K, 3 per S1, 4 per D2 pair)
         // and reserved before sizing the filter; per-bucket slack adds 1/256 of the filter size.
-        const uint64_t key_bound = 4ULL * std::max<uint64_t>(cfg.max_d2_pairs, 4096ULL * kMaxK) +
-                                   static_cast<uint64_t>(kMaxK) + 3ULL * static_cast<uint64_t>(kMaxS1);
+        // On small GPUs the D2 pair budget shrinks so staging plus a 64 MiB filter fit the free VRAM.
+        const uint64_t fixed_keys = static_cast<uint64_t>(kMaxK) + 3ULL * static_cast<uint64_t>(kMaxS1);
+        constexpr uint64_t kStageBytesPerKey = 18;  // slots (1.25 x 8 B) + overflow list (8 B)
+        const size_t head_b = 768ULL << 20, min_bloom_b = 64ULL << 20;
+        const size_t avail_b = (free_b > head_b + min_bloom_b) ? (free_b - head_b - min_bloom_b) : 0;
+        const uint64_t pairs_fit = (avail_b / kStageBytesPerKey > fixed_keys)
+            ? (avail_b / kStageBytesPerKey - fixed_keys) / 4ULL : 0ULL;
+        cfg.max_d2_pairs = std::min<uint64_t>(cfg.max_d2_pairs, pairs_fit);
+        const uint64_t key_bound = 4ULL * std::max<uint64_t>(cfg.max_d2_pairs, 4096ULL * kMaxK) + fixed_keys;
         const size_t stage_b = static_cast<size_t>(key_bound + key_bound / 4ULL + key_bound) * sizeof(uint64_t);
         int bloom_mb = std::max(16, cfg.bloom_mb);
-        const size_t reserve_b = (768ULL << 20) + stage_b;
+        const size_t reserve_b = head_b + stage_b;
         size_t max_safe_mb = (free_b > reserve_b + (132ULL << 20)) ? (((free_b - reserve_b) >> 20) * 256ULL / 257ULL) : 64;
         if (static_cast<size_t>(bloom_mb) > max_safe_mb) {
             bloom_mb = static_cast<int>(std::max<size_t>(64, max_safe_mb));
