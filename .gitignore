@@ -93,6 +93,7 @@ cpp/struct_inv/test_struct_inv
 cpp/struct_lns_v2/struct_lns_v2
 cpp/struct_lns_v2/test_struct_lns_v2
 cpp/triwalk_v9/triwalk_v9
+cpp/gcg_slowcool/gcg
 cpp/triwalk_v9/triwalk_cli
 cpp/triwalk_v9/test_triwalk
 cpp/triwalk_v9/test_triwalk_v9
@@ -130,3 +131,4 @@ cuda/stamppool_gpu/test_stamppool_gpu
 
 # Unfinished experimental prototypes
 cuda/bilinear_mitm/
+pub/

@@ -37,7 +37,7 @@ void print_usage(const char* prog) {
         << "  --ids <file|dev40|list>     Puzzle IDs (dev40.json, shard_spec.json, file, or comma list)\n"
         << "  --shard-spec <json>         Kaggle shard_spec.json (auto-reads puzzle_ids & puzzles_csv)\n"
         << "  --seconds-per-puzzle <f>    Time budget per puzzle in seconds (default: 5.0)\n"
-        << "  --bloom-mb <int>            GPU Bloom filter VRAM in MiB per GPU (default: 2048, auto-clamped)\n"
+        << "  --bloom-mb <int>            GPU Bloom filter VRAM in MiB per GPU (default: 128, auto-clamped)\n"
         << "  --gpu <id>                  Single CUDA GPU device ID (default: 0)\n"
         << "  --gpus <count>              Number of GPUs to run in parallel (default: 1; use 2 on Kaggle 2x T4)\n"
         << "  --seed <int>                Random seed (default: 42)\n"

@@ -1548,9 +1548,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if not chunk:
                 continue
             try:
-                with ProcessPoolExecutor(
-                    max_workers=jobs, mp_context=mp_ctx, max_tasks_per_child=16
-                ) as ex:
+                pool_kw = {"max_tasks_per_child": 16} if sys.version_info >= (3, 11) else {}
+                with ProcessPoolExecutor(max_workers=jobs, mp_context=mp_ctx, **pool_kw) as ex:
                     fut_to_pid = {ex.submit(_recomb_worker_unpack, _make_task(pid, workers)): pid for pid in chunk}
                     for fut in as_completed(fut_to_pid):
                         pid_done = fut_to_pid[fut]

@@ -148,7 +148,7 @@ struct DivisorPairQuery {
 
 struct GpuOracleConfig {
     int gpu_id = 0;
-    int bloom_mb = 2048;         // Total Bloom filter VRAM in MiB (split 50/50 across 2 halves; auto-clamped)
+    int bloom_mb = 128;          // Total Bloom filter VRAM in MiB (16 bits/key in one 32B sector; auto-clamped)
     bool enable_5a = true;       // (d op s) op k and (d op k) op s
     bool enable_6a = true;       // S1*S1 +- D2
     bool enable_6b = true;       // D2*k +- D2
