@@ -162,6 +162,10 @@ struct BloomStage {
     uint32_t* ovf_count;
 };
 
+inline uint32_t stage_slots(uint64_t max_keys, uint32_t n_buckets) {
+    return static_cast<uint32_t>(max_keys / n_buckets + max_keys / (4ULL * n_buckets) + 16ULL);
+}
+
 __device__ __forceinline__ void bloom_stage(const BloomStage& st, uint64_t half_words, uint64_t val) {
     const uint64_t h = bloom_hash(val);
     const uint32_t b = static_cast<uint32_t>((bloom_block_idx(h, half_words) << 2) >> kBloomBucketShift);
@@ -2833,8 +2837,14 @@ struct GpuD2Oracle::Impl {
         CUDA_CHECK(cudaEventCreate(&ev_b1));
 
         // Clamp Bloom size cleanly to leave >= 768 MiB headroom for tables/context (zero OOM on 2070 & T4!)
+        // Bloom staging is preallocated from the exact per-build key bound (K, 3 per S1, 4 per D2 pair)
+        // and reserved before sizing the filter; per-bucket slack adds 1/256 of the filter size.
+        const uint64_t key_bound = 4ULL * std::max<uint64_t>(cfg.max_d2_pairs, 4096ULL * kMaxK) +
+                                   static_cast<uint64_t>(kMaxK) + 3ULL * static_cast<uint64_t>(kMaxS1);
+        const size_t stage_b = static_cast<size_t>(key_bound + key_bound / 4ULL + key_bound) * sizeof(uint64_t);
         int bloom_mb = std::max(16, cfg.bloom_mb);
-        size_t max_safe_mb = (free_b > (900ULL << 20)) ? ((free_b - (768ULL << 20)) >> 20) : 64;
+        const size_t reserve_b = (768ULL << 20) + stage_b;
+        size_t max_safe_mb = (free_b > reserve_b + (132ULL << 20)) ? (((free_b - reserve_b) >> 20) * 256ULL / 257ULL) : 64;
         if (static_cast<size_t>(bloom_mb) > max_safe_mb) {
             bloom_mb = static_cast<int>(std::max<size_t>(64, max_safe_mb));
             cfg.bloom_mb = bloom_mb;
@@ -2849,6 +2859,8 @@ struct GpuD2Oracle::Impl {
         n_buckets = static_cast<uint32_t>(((half_words << 1) + (1ULL << kBloomBucketShift) - 1) >> kBloomBucketShift);
         CUDA_CHECK(cudaMalloc(&d_bucket_counts, n_buckets * sizeof(uint32_t)));
         CUDA_CHECK(cudaMalloc(&d_ovf_count, sizeof(uint32_t)));
+        stage_keys_cap = static_cast<size_t>(stage_slots(key_bound, n_buckets)) * n_buckets + key_bound;
+        CUDA_CHECK(cudaMalloc(&d_stage_keys, stage_keys_cap * sizeof(uint64_t)));
 
         CUDA_CHECK(cudaMalloc(&d_K, kMaxK * sizeof(uint64_t)));
         CUDA_CHECK(cudaMalloc(&d_K_div, kMaxK * sizeof(FastDiv64)));
@@ -3171,7 +3183,7 @@ void GpuD2Oracle::build_d2_launch(
     // uniform-hash slack and the overflow list holds the full bound, so no key can be dropped.
     const uint64_t max_keys = static_cast<uint64_t>(nK) + 3ULL * static_cast<uint64_t>(nS1) +
                               4ULL * static_cast<uint64_t>(nS1_d2) * static_cast<uint64_t>(nK);
-    const uint32_t cap = static_cast<uint32_t>(max_keys / impl_->n_buckets + max_keys / (4ULL * impl_->n_buckets) + 256ULL);
+    const uint32_t cap = stage_slots(max_keys, impl_->n_buckets);
     const size_t need = static_cast<size_t>(cap) * impl_->n_buckets + max_keys;
     if (need > impl_->stage_keys_cap) {
         CUDA_CHECK(cudaStreamSynchronize(impl_->stream));
