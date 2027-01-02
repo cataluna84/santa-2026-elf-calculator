@@ -93,29 +93,42 @@ struct RawJointHit {
 // Device Helpers: 2-Half 64-Bit-Word Blocked Bloom Filter + Open Hash Tables
 // ============================================================================
 
-__device__ __forceinline__ uint64_t make_mask4(uint64_t h) {
-    return (1ULL << (h & 63U)) |
-           (1ULL << ((h >> 6) & 63U)) |
-           (1ULL << ((h >> 12) & 63U)) |
-           (1ULL << ((h >> 18) & 63U));
+__device__ __forceinline__ uint64_t mask4_from(uint64_t bits) {
+    return (1ULL << (bits & 63U)) | (1ULL << ((bits >> 6) & 63U)) |
+           (1ULL << ((bits >> 12) & 63U)) | (1ULL << ((bits >> 18) & 63U));
 }
 
-__device__ __forceinline__ void bloom_insert(
-    uint64_t* __restrict__ bloom0,
-    uint64_t* __restrict__ bloom1,
-    uint64_t half_words,
-    uint64_t val) {
-    uint64_t h0 = sm64(val ^ kSeed0);
-    uint64_t idx0 = __umul64hi(h0, half_words);
-    uint64_t m0 = make_mask4(h0);
-    atomicOr(reinterpret_cast<unsigned long long*>(&bloom0[idx0]),
-             static_cast<unsigned long long>(m0));
+// Sector-blocked Bloom: each key sets 16 bits (4 per word) inside one 32-byte DRAM sector, so an
+// insert or probe touches exactly one sector. The two halves form one contiguous block space.
+__device__ __forceinline__ uint64_t bloom_hash(uint64_t val) { return sm64(val ^ kSeed0); }
 
-    uint64_t h1 = sm64(val ^ kSeed1);
-    uint64_t idx1 = __umul64hi(h1, half_words);
-    uint64_t m1 = make_mask4(h1);
-    atomicOr(reinterpret_cast<unsigned long long*>(&bloom1[idx1]),
-             static_cast<unsigned long long>(m1));
+__device__ __forceinline__ uint64_t bloom_block_idx(uint64_t h, uint64_t half_words) {
+    return __umul64hi(h, half_words >> 1);  // (2 * half_words) / 4 blocks
+}
+
+__device__ __forceinline__ uint64_t* bloom_block_ptr(
+    uint64_t* bloom0, uint64_t* bloom1, uint64_t half_words, uint64_t blk) {
+    const uint64_t w = blk << 2;
+    return (w < half_words) ? &bloom0[w] : &bloom1[w - half_words];
+}
+
+__device__ __forceinline__ void bloom_masks(uint64_t h, uint64_t m[4]) {
+    const uint64_t h2 = sm64(h ^ kSeed1);
+    m[0] = mask4_from(h);
+    m[1] = mask4_from(h >> 24);
+    m[2] = mask4_from(h2);
+    m[3] = mask4_from(h2 >> 24);
+}
+
+__device__ __forceinline__ void bloom_or_hashed(
+    uint64_t* __restrict__ bloom0, uint64_t* __restrict__ bloom1, uint64_t half_words, uint64_t h) {
+    uint64_t* base = bloom_block_ptr(bloom0, bloom1, half_words, bloom_block_idx(h, half_words));
+    uint64_t m[4];
+    bloom_masks(h, m);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        atomicOr(reinterpret_cast<unsigned long long*>(base + i), static_cast<unsigned long long>(m[i]));
+    }
 }
 
 __device__ __forceinline__ bool bloom_test(
@@ -124,15 +137,67 @@ __device__ __forceinline__ bool bloom_test(
     uint64_t half_words,
     uint64_t val) {
     if (val == 0ULL) return false;
-    uint64_t h0 = sm64(val ^ kSeed0);
-    uint64_t idx0 = __umul64hi(h0, half_words);
-    uint64_t m0 = make_mask4(h0);
-    if ((__ldg(&bloom0[idx0]) & m0) != m0) return false;
+    const uint64_t h = bloom_hash(val);
+    const uint64_t* base = bloom_block_ptr(const_cast<uint64_t*>(bloom0), const_cast<uint64_t*>(bloom1),
+                                           half_words, bloom_block_idx(h, half_words));
+    const ulonglong2* q = reinterpret_cast<const ulonglong2*>(base);
+    const ulonglong2 a = __ldg(q);
+    const ulonglong2 b = __ldg(q + 1);
+    uint64_t m[4];
+    bloom_masks(h, m);
+    return ((a.x & m[0]) == m[0]) & ((a.y & m[1]) == m[1]) & ((b.x & m[2]) == m[2]) & ((b.y & m[3]) == m[3]);
+}
 
-    uint64_t h1 = sm64(val ^ kSeed1);
-    uint64_t idx1 = __umul64hi(h1, half_words);
-    uint64_t m1 = make_mask4(h1);
-    return (__ldg(&bloom1[idx1]) & m1) == m1;
+// Bucketed Bloom build: keys are staged per 32 KiB slice of the filter; one block per slice then
+// builds the slice in shared memory and stores it with coalesced writes (no memset, no DRAM atomics).
+constexpr uint32_t kBloomBucketShift = 12;  // 2^12 words = 32 KiB per bucket
+constexpr uint32_t kBloomBucketWords = 1U << kBloomBucketShift;
+constexpr int kBloomApplyThreads = 512;
+
+struct BloomStage {
+    uint64_t* keys;
+    uint32_t* counts;
+    uint32_t cap;
+    uint64_t* ovf_keys;   // sized to the total key bound, so it cannot overflow
+    uint32_t* ovf_count;
+};
+
+__device__ __forceinline__ void bloom_stage(const BloomStage& st, uint64_t half_words, uint64_t val) {
+    const uint64_t h = bloom_hash(val);
+    const uint32_t b = static_cast<uint32_t>((bloom_block_idx(h, half_words) << 2) >> kBloomBucketShift);
+    const uint32_t slot = atomicAdd(&st.counts[b], 1U);
+    if (slot < st.cap) st.keys[static_cast<size_t>(b) * st.cap + slot] = h;
+    else st.ovf_keys[atomicAdd(st.ovf_count, 1U)] = h;
+}
+
+__global__ void __launch_bounds__(kBloomApplyThreads) bloom_apply_staged_kernel(
+    BloomStage st, uint64_t* __restrict__ bloom0, uint64_t* __restrict__ bloom1, uint64_t half_words) {
+    __shared__ unsigned long long sw[kBloomBucketWords];
+    const uint32_t b = blockIdx.x;
+    for (uint32_t i = threadIdx.x; i < kBloomBucketWords; i += blockDim.x) sw[i] = 0ULL;
+    __syncthreads();
+    const uint32_t n = min(st.counts[b], st.cap);
+    const uint64_t* src = st.keys + static_cast<size_t>(b) * st.cap;
+    const uint64_t w0 = static_cast<uint64_t>(b) << kBloomBucketShift;
+    for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
+        const uint64_t h = src[i];
+        const uint32_t lw = static_cast<uint32_t>((bloom_block_idx(h, half_words) << 2) - w0);
+        uint64_t m[4];
+        bloom_masks(h, m);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) atomicOr(&sw[lw + k], static_cast<unsigned long long>(m[k]));
+    }
+    __syncthreads();
+    uint64_t* dst = (w0 < half_words) ? &bloom0[w0] : &bloom1[w0 - half_words];
+    for (uint32_t i = threadIdx.x; i < kBloomBucketWords; i += blockDim.x) dst[i] = sw[i];
+}
+
+__global__ void bloom_apply_overflow_kernel(
+    BloomStage st, uint64_t* __restrict__ bloom0, uint64_t* __restrict__ bloom1, uint64_t half_words) {
+    const uint32_t n = *st.ovf_count;
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        bloom_or_hashed(bloom0, bloom1, half_words, st.ovf_keys[i]);
+    }
 }
 
 __device__ __forceinline__ int32_t ht_find(
@@ -266,23 +331,18 @@ __global__ void build_d2_seed_ks1_kernel(
     const uint64_t* __restrict__ d_S1,
     int nS1,
     uint64_t value_limit,
-    uint64_t* __restrict__ bloom0,
-    uint64_t* __restrict__ bloom1,
-    uint64_t half_words) {
-    int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (tid < nK) {
-        bloom_insert(bloom0, bloom1, half_words, d_K[tid]);
+    uint64_t half_words,
+    BloomStage stage) {
+    const int stride = blockDim.x * gridDim.x;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < nK; i += stride) {
+        bloom_stage(stage, half_words, d_K[i]);
     }
-    for (int i = tid; i < nS1; i += blockDim.x * gridDim.x) {
-        uint64_t s = d_S1[i];
-        bloom_insert(bloom0, bloom1, half_words, s);
-        if (s <= value_limit - s) {
-            bloom_insert(bloom0, bloom1, half_words, s + s);
-        }
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < nS1; i += stride) {
+        const uint64_t s = d_S1[i];
+        bloom_stage(stage, half_words, s);
+        if (s <= value_limit - s) bloom_stage(stage, half_words, s + s);
         uint64_t sq = 0;
-        if (mul_le_limit(s, s, value_limit, sq)) {
-            bloom_insert(bloom0, bloom1, half_words, sq);
-        }
+        if (mul_le_limit(s, s, value_limit, sq)) bloom_stage(stage, half_words, sq);
     }
 }
 
@@ -295,9 +355,8 @@ __global__ void build_d2_main_kernel(
     const uint32_t* __restrict__ d_S1_d2_idx,
     int nS1_d2,
     uint64_t value_limit,
-    uint64_t* __restrict__ bloom0,
-    uint64_t* __restrict__ bloom1,
     uint64_t half_words,
+    BloomStage stage,
     unsigned long long* __restrict__ d_insert_count) {
     __shared__ uint64_t sK[kMaxK];
 
@@ -320,39 +379,30 @@ __global__ void build_d2_main_kernel(
         const uint64_t s = d_S1[s_idx];
         const FastDiv64 s_div = d_S1_div[s_idx];
 
-        for (int j = lane; j < nK; j += 32) {
-            const uint64_t k = sK[j];
-            const FastDiv64& kd = d_K_div[j];
+        for (int jb = 0; jb < nK; jb += 32) {
+            const int j = jb + lane;
+            const bool in = j < nK;
+            const uint64_t k = in ? sK[j] : 1ULL;
+            const FastDiv64 kd = d_K_div[in ? j : 0];
 
             // 1. s + k
-            if (s <= value_limit - k) {
-                bloom_insert(bloom0, bloom1, half_words, s + k);
-                ++local_cnt;
-            }
+            const bool v_add = in && s <= value_limit - k;
             // 2. |s - k|
-            if (s != k) {
-                bloom_insert(bloom0, bloom1, half_words, (s > k) ? (s - k) : (k - s));
-                ++local_cnt;
-            }
+            const bool v_sub = in && s != k;
             // 3. s * k (using precomputed floor(L / k))
-            if (s <= kd.mul_lim) {
-                bloom_insert(bloom0, bloom1, half_words, s * k);
-                ++local_cnt;
-            }
+            const bool v_mul = in && s <= kd.mul_lim;
             // 4. exact division s / k or k / s (zero hardware divisions!)
-            if (s >= k) {
-                uint64_t q = 0;
-                if (kd.try_div(s, q) && q >= 1ULL && q <= value_limit) {
-                    bloom_insert(bloom0, bloom1, half_words, q);
-                    ++local_cnt;
-                }
-            } else {
-                uint64_t q = 0;
-                if (s_div.try_div(k, q) && q >= 1ULL && q <= value_limit) {
-                    bloom_insert(bloom0, bloom1, half_words, q);
-                    ++local_cnt;
-                }
+            uint64_t q = 0;
+            bool v_div = false;
+            if (in) {
+                v_div = (s >= k) ? kd.try_div(s, q) : s_div.try_div(k, q);
+                v_div = v_div && q >= 1ULL && q <= value_limit;
             }
+            if (v_add) bloom_stage(stage, half_words, s + k);
+            if (v_sub) bloom_stage(stage, half_words, (s > k) ? (s - k) : (k - s));
+            if (v_mul) bloom_stage(stage, half_words, s * k);
+            if (v_div) bloom_stage(stage, half_words, q);
+            local_cnt += static_cast<unsigned long long>(v_add) + v_sub + v_mul + v_div;
         }
     }
 
@@ -2669,6 +2719,11 @@ struct GpuD2Oracle::Impl {
     size_t half_bytes = 0;
     uint64_t* d_bloom0 = nullptr;
     uint64_t* d_bloom1 = nullptr;
+    uint32_t n_buckets = 0;
+    uint32_t* d_bucket_counts = nullptr;
+    uint64_t* d_stage_keys = nullptr;
+    uint32_t* d_ovf_count = nullptr;
+    size_t stage_keys_cap = 0;
 
     // Pool buffers
     uint64_t* d_K = nullptr;
@@ -2791,6 +2846,9 @@ struct GpuD2Oracle::Impl {
 
         CUDA_CHECK(cudaMalloc(&d_bloom0, half_bytes));
         CUDA_CHECK(cudaMalloc(&d_bloom1, half_bytes));
+        n_buckets = static_cast<uint32_t>(((half_words << 1) + (1ULL << kBloomBucketShift) - 1) >> kBloomBucketShift);
+        CUDA_CHECK(cudaMalloc(&d_bucket_counts, n_buckets * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMalloc(&d_ovf_count, sizeof(uint32_t)));
 
         CUDA_CHECK(cudaMalloc(&d_K, kMaxK * sizeof(uint64_t)));
         CUDA_CHECK(cudaMalloc(&d_K_div, kMaxK * sizeof(FastDiv64)));
@@ -2856,6 +2914,9 @@ struct GpuD2Oracle::Impl {
         if (p_S1_d2_idx) cudaFreeHost(p_S1_d2_idx);
         cudaFree(d_bloom0);
         cudaFree(d_bloom1);
+        cudaFree(d_bucket_counts);
+        cudaFree(d_stage_keys);
+        cudaFree(d_ovf_count);
         cudaFree(d_K);
         cudaFree(d_K_div);
         cudaFree(d_S1);
@@ -2982,9 +3043,9 @@ void GpuD2Oracle::build_d2_launch(
 
     // 1. Start async Bloom memset immediately while host prepares hash tables
     CUDA_CHECK(cudaEventRecord(impl_->ev_m0, impl_->stream));
-    CUDA_CHECK(cudaMemsetAsync(impl_->d_bloom0, 0, impl_->half_bytes, impl_->stream));
-    CUDA_CHECK(cudaMemsetAsync(impl_->d_bloom1, 0, impl_->half_bytes, impl_->stream));
+    CUDA_CHECK(cudaMemsetAsync(impl_->d_ovf_count, 0, sizeof(uint32_t), impl_->stream));
     CUDA_CHECK(cudaMemsetAsync(impl_->d_insert_count, 0, sizeof(unsigned long long), impl_->stream));
+    CUDA_CHECK(cudaMemsetAsync(impl_->d_bucket_counts, 0, impl_->n_buckets * sizeof(uint32_t), impl_->stream));
     CUDA_CHECK(cudaEventRecord(impl_->ev_m1, impl_->stream));
 
     // Prepare host mirrors & open-addressed hash tables in parallel with GPU memset
@@ -3106,10 +3167,23 @@ void GpuD2Oracle::build_d2_launch(
             impl_->d_S1_f, impl_->d_S1_div,
             impl_->d_htS1_keys, impl_->d_htS1_vals, impl_->htS1_mask);
     }
+    // Staging sized from the exact key bound (K, 3 per S1, 4 per D2 pair); per-bucket slots get
+    // uniform-hash slack and the overflow list holds the full bound, so no key can be dropped.
+    const uint64_t max_keys = static_cast<uint64_t>(nK) + 3ULL * static_cast<uint64_t>(nS1) +
+                              4ULL * static_cast<uint64_t>(nS1_d2) * static_cast<uint64_t>(nK);
+    const uint32_t cap = static_cast<uint32_t>(max_keys / impl_->n_buckets + max_keys / (4ULL * impl_->n_buckets) + 256ULL);
+    const size_t need = static_cast<size_t>(cap) * impl_->n_buckets + max_keys;
+    if (need > impl_->stage_keys_cap) {
+        CUDA_CHECK(cudaStreamSynchronize(impl_->stream));
+        CUDA_CHECK(cudaFree(impl_->d_stage_keys));
+        CUDA_CHECK(cudaMalloc(&impl_->d_stage_keys, need * sizeof(uint64_t)));
+        impl_->stage_keys_cap = need;
+    }
+    const BloomStage stage{impl_->d_stage_keys, impl_->d_bucket_counts, cap,
+                           impl_->d_stage_keys + static_cast<size_t>(cap) * impl_->n_buckets, impl_->d_ovf_count};
     int seed_blocks = std::max(1, std::min(512, (std::max(nK, nS1) + 255) / 256));
     build_d2_seed_ks1_kernel<<<seed_blocks, 256, 0, impl_->stream>>>(
-        impl_->d_K, nK, impl_->d_S1, nS1, value_limit,
-        impl_->d_bloom0, impl_->d_bloom1, impl_->half_words);
+        impl_->d_K, nK, impl_->d_S1, nS1, value_limit, impl_->half_words, stage);
 
     if (nK > 0 && nS1_d2 > 0) {
         int main_blocks = std::max(1, std::min(impl_->dev_info.sm_count * 16, (nS1_d2 + 7) / 8));
@@ -3118,9 +3192,14 @@ void GpuD2Oracle::build_d2_launch(
             impl_->d_S1, impl_->d_S1_div,
             impl_->d_S1_d2_idx, nS1_d2,
             value_limit,
-            impl_->d_bloom0, impl_->d_bloom1, impl_->half_words,
+            impl_->half_words,
+            stage,
             impl_->d_insert_count);
     }
+    bloom_apply_staged_kernel<<<impl_->n_buckets, kBloomApplyThreads, 0, impl_->stream>>>(
+        stage, impl_->d_bloom0, impl_->d_bloom1, impl_->half_words);
+    bloom_apply_overflow_kernel<<<impl_->dev_info.sm_count * 4, 256, 0, impl_->stream>>>(
+        stage, impl_->d_bloom0, impl_->d_bloom1, impl_->half_words);
     CUDA_CHECK(cudaEventRecord(impl_->ev_b1, impl_->stream));
 }
 
