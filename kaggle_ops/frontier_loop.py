@@ -168,21 +168,26 @@ def reheat(store: Store, puzzles_csv: Path, ids: list[str], sec: int,
                            "--ids", idl, "--seconds-per-puzzle", str(sec), "--seed", str(seed),
                            "--out-csv", str(run / "d2.csv"), "--out-dir", str(run / "d2")],
                           stdout=open(run / "d2.log", "w"), stderr=subprocess.STDOUT) if gpu.exists() else None
-    searched = False
+    searched: set[str] = set()
     for name, proc in (("gcg", gcg), ("d2", d2)):
         if proc is None:
             continue
-        searched |= proc.wait() == 0
+        ok = proc.wait() == 0
+        if name == "d2" and ok:
+            searched.update(ids)
         if name == "gcg" and (run / "gcg_out.txt").exists():
+            text = (run / "gcg_out.txt").read_text()
+            if ok:
+                searched.update(ln.split()[1] for ln in text.splitlines()
+                                if ln[:2] in ("R ", "V ") and len(ln.split()) > 1)
             write_programs(run / "gcg.csv", gcg_results(run / "gcg_out.txt"))
         if proc.returncode != 0:
             print(f"[reheat] {name} exited {proc.returncode}, see {run / (name + '.log')}", flush=True)
         out = run / f"{name}.csv"
         if out.exists():
             print(f"[reheat] {name}: saved {store.offer(out, name)}", flush=True)
-    if searched:
-        for pid in ids:
-            store.state["reheated"][pid] = started
+    for pid in searched & set(ids):
+        store.state["reheated"][pid] = started
 
 
 def main() -> int:
