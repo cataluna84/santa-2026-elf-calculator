@@ -23,6 +23,11 @@ KAGGLE = str(ROOT / ".venv/bin/kaggle")
 csv.field_size_limit(1 << 24)
 
 
+def has_program_header(path: Path) -> bool:
+    with open(path, encoding="utf-8-sig", newline="") as fh:
+        return fh.readline().strip().replace(" ", "").startswith("id,program")
+
+
 def read_programs(path: Path) -> dict[str, str]:
     with open(path, encoding="utf-8-sig", newline="") as fh:
         rd = csv.DictReader(fh)
@@ -102,7 +107,7 @@ def harvest(store: Store, top: int) -> list[Path]:
                            capture_output=True, text=True)
         if r.returncode != 0:
             print(f"[harvest] {ref}: {r.stderr.strip()[:200]}", flush=True)
-        files += [p for p in dst.rglob("*.csv")]
+        files += [p for p in dst.rglob("*.csv") if has_program_header(p)]
     return files
 
 
@@ -124,7 +129,8 @@ def reheat(store: Store, puzzles_csv: Path, pools: list[Path], ids: list[str], s
     for name, proc in (("tw", tw), ("d2", d2)):
         if proc is None:
             continue
-        proc.wait()
+        if proc.wait() != 0:
+            print(f"[reheat] {name} exited {proc.returncode}, see {run / (name + '.log')}", flush=True)
         out = run / f"{name}.csv"
         if out.exists():
             print(f"[reheat] {name}: saved {store.offer(out, name)}", flush=True)
