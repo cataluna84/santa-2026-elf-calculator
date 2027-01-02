@@ -43,6 +43,20 @@ First pass: `relwalk --seconds 60 --threads 4 --kmax 25 --cycle 60` over all 44 
 from the 123,242 pool, found 0 wins. The pool programs already sit in deep local minima, so
 60 s per puzzle is not enough to beat them.
 
+### Second pass on the T4 GPU (CUDA 12.8, `sm_75`)
+
+| Engine | Puzzles | Budget | Wins |
+|---|---:|---|---:|
+| `cuda/d3hub_gpu` | 44 gap puzzles | 120 s each | 0 |
+| `cpp/relwalk` | 44 gap puzzles | 300 s each, 3 threads | 0 |
+| `cpp/triwalk_v9` with all 11 public submissions as `--pool-csvs` | 44 gap puzzles | 120 s each | 0 |
+| `cuda/d2_engine` | all 1000 | 4 s each, 2 GiB Bloom | 0 (1000/1000 verified) |
+| `cpp/relwalk` | 441 of 956 non-gap puzzles | 20 s each | 0 |
+
+None of our engines beats the 123,242 pool at these budgets. The leaderboard leaders (117,976 to
+120,311) have private programs that are about 2.5% shorter. To close that gap we need new search
+structure (the backward `c*f±r` beam, Horner cascades), not more time on the current engines.
+
 ## Next steps toward gold
 
 1. Give search time to gap puzzles first: `relwalk --ids $(python -m src.gap_targets ... --ids-only)`.
