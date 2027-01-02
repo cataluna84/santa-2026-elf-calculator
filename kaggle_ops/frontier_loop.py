@@ -1,5 +1,8 @@
 """Harvest the public frontier, keep the shortest verified program per puzzle, and reheat
-recently changed puzzles (300 s) with triwalk_v9 on the CPU and d2_engine on the GPU.
+recently changed puzzles (300 s) with the gcg slow-cooling annealer on the CPU and d2_engine on the GPU.
+
+gcg matched 1 of 16 late-December public improvements in 240 CPU-s each; triwalk_v9 and the
+public GPU walk engine (pulir) matched 0 (runs/research_notes.md).
 
 Recently changed programs are the only ones where short reheats still pay
 (Kaggle discussion 773799: 31 finds/100 CPU-h within 36 h of a change, 0 in 497 older runs).
@@ -122,28 +125,56 @@ def harvest(store: Store, top: int) -> list[Path]:
     return files
 
 
-def reheat(store: Store, puzzles_csv: Path, pools: list[Path], ids: list[str], sec: int,
+def gcg_results(path: Path) -> dict[str, str]:
+    """Shortest program per id from the `R <id> <start> <len>` blocks of a gcg output file."""
+    best: dict[str, list] = {}
+    lines = path.read_text().split("\n")
+    i = 0
+    while i < len(lines):
+        t = lines[i].split()
+        i += 1
+        if len(t) != 4 or t[0] != "R":
+            continue
+        n = int(t[3])
+        prog = [[op, int(a), int(b), int(d)] for op, a, b, d in (ln.split() for ln in lines[i:i + n])]
+        i += n
+        if t[1] not in best or n < len(best[t[1]]):
+            best[t[1]] = prog
+    return {pid: json.dumps(p, separators=(",", ":")) for pid, p in best.items()}
+
+
+def reheat(store: Store, puzzles_csv: Path, ids: list[str], sec: int,
            threads: int, seed: int) -> None:
     started = time.time()
-    pools = [p for p in pools if has_program_header(p, allow_bom=False)]
     run = store.root / "reheat" / time.strftime("%Y%m%d_%H%M%S")
     run.mkdir(parents=True, exist_ok=True)
     idl = ",".join(ids)
-    common = ["--puzzles", str(puzzles_csv), "--init", str(store.base_path), "--ids", idl,
-              "--seconds-per-puzzle", str(sec), "--seed", str(seed)]
-    tw = subprocess.Popen([str(ROOT / "cpp/triwalk_v9/triwalk_v9"), *common,
-                           "--pool-csvs", ",".join(map(str, pools)), "--threads", str(threads),
-                           "--out-csv", str(run / "tw.csv"), "--out-dir", str(run / "tw")],
-                          stdout=open(run / "tw.log", "w"), stderr=subprocess.STDOUT)
+    gcg_dir = ROOT / "cpp/gcg_slowcool"
+    seeds = max(1, -(-threads // len(ids)))
+    with open(run / "gcg_jobs.txt", "w") as fh:
+        for k, pid in enumerate(ids):
+            prog = json.loads(store.base[pid])
+            for s in range(seeds):
+                fh.write(f"J {pid} {sec} {seed + 1000 * k + s} {len(prog)}\n")
+                fh.writelines(f"{op} {a} {b} {d}\n" for op, a, b, d in prog)
+    gcg = subprocess.Popen([str(gcg_dir / "gcg"), "--puzzles", str(puzzles_csv),
+                            "--best", str(store.base_path), "--jobs", str(run / "gcg_jobs.txt"),
+                            "--threads", str(threads), "--secs", str(sec), "--cyc", str(sec),
+                            "--rb", "0.5", "--keep", "best", "--cfg", str(gcg_dir / "reheat.cfg"),
+                            "--out", str(run / "gcg_out.txt")],
+                           stdout=open(run / "gcg.log", "w"), stderr=subprocess.STDOUT)
     gpu = ROOT / "cuda/d2_engine/d2_engine"
-    d2 = subprocess.Popen([str(gpu), *common, "--out-csv", str(run / "d2.csv"),
-                           "--out-dir", str(run / "d2")],
+    d2 = subprocess.Popen([str(gpu), "--puzzles", str(puzzles_csv), "--init", str(store.base_path),
+                           "--ids", idl, "--seconds-per-puzzle", str(sec), "--seed", str(seed),
+                           "--out-csv", str(run / "d2.csv"), "--out-dir", str(run / "d2")],
                           stdout=open(run / "d2.log", "w"), stderr=subprocess.STDOUT) if gpu.exists() else None
     searched = False
-    for name, proc in (("tw", tw), ("d2", d2)):
+    for name, proc in (("gcg", gcg), ("d2", d2)):
         if proc is None:
             continue
         searched |= proc.wait() == 0
+        if name == "gcg" and (run / "gcg_out.txt").exists():
+            write_programs(run / "gcg.csv", gcg_results(run / "gcg_out.txt"))
         if proc.returncode != 0:
             print(f"[reheat] {name} exited {proc.returncode}, see {run / (name + '.log')}", flush=True)
         out = run / f"{name}.csv"
@@ -181,7 +212,7 @@ def main() -> int:
                      key=lambda p: -store.lens[p])
         print(f"[loop] total={store.total()} reheat={len(ids)}", flush=True)
         if ids:
-            reheat(store, a.puzzles, pools, ids, a.reheat_sec, a.threads, int(t0))
+            reheat(store, a.puzzles, ids, a.reheat_sec, a.threads, int(t0))
             store.save()
             print(f"[loop] total={store.total()}", flush=True)
         if a.once:

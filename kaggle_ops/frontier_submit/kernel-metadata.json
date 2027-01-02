@@ -10,6 +10,6 @@
   "enable_internet": false,
   "dataset_sources": [],
   "competition_sources": ["santa-2026"],
-  "kernel_sources": ["ozertuu/santa-2026-public-frontier-lb-123-235"],
+  "kernel_sources": ["ozertuu/santa-2026-public-frontier-lb-123-233"],
   "model_sources": []
 }
