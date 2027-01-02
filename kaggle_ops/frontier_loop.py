@@ -23,13 +23,16 @@ KAGGLE = str(ROOT / ".venv/bin/kaggle")
 csv.field_size_limit(1 << 24)
 
 
-def has_program_header(path: Path) -> bool:
-    with open(path, encoding="utf-8-sig", newline="") as fh:
-        return fh.readline().strip().replace(" ", "").startswith("id,program")
+def has_program_header(path: Path, allow_bom: bool = True) -> bool:
+    with open(path, "rb") as fh:
+        head = fh.readline()
+    if allow_bom and head.startswith(b"\xef\xbb\xbf"):
+        head = head[3:]
+    return head.replace(b" ", b"").startswith(b"id,program")
 
 
 def read_programs(path: Path) -> dict[str, str]:
-    with open(path, encoding="utf-8-sig", newline="") as fh:
+    with open(path, encoding="utf-8-sig", errors="replace", newline="") as fh:
         rd = csv.DictReader(fh)
         if not rd.fieldnames or not {"id", "program"} <= set(rd.fieldnames):
             return {}
@@ -57,7 +60,12 @@ class Store:
         if not self.base_path.exists():
             if seed_base is None:
                 sys.exit("no store yet: pass --seed-base")
-            write_programs(self.base_path, read_programs(seed_base))
+            self.base = {}
+            self.lens = {}
+            self.state = {"changed": {}, "reheated": {}}
+            self.offer(seed_base, "seed")
+            self.state = {"changed": {}, "reheated": {}}
+            write_programs(self.base_path, self.base)
         self.base = read_programs(self.base_path)
         self.lens = {k: len(json.loads(v)) for k, v in self.base.items()}
         self.state = json.loads(self.state_path.read_text()) if self.state_path.exists() else {
@@ -113,6 +121,8 @@ def harvest(store: Store, top: int) -> list[Path]:
 
 def reheat(store: Store, puzzles_csv: Path, pools: list[Path], ids: list[str], sec: int,
            threads: int, seed: int) -> None:
+    started = time.time()
+    pools = [p for p in pools if has_program_header(p, allow_bom=False)]
     run = store.root / "reheat" / time.strftime("%Y%m%d_%H%M%S")
     run.mkdir(parents=True, exist_ok=True)
     idl = ",".join(ids)
@@ -126,17 +136,19 @@ def reheat(store: Store, puzzles_csv: Path, pools: list[Path], ids: list[str], s
     d2 = subprocess.Popen([str(gpu), *common, "--out-csv", str(run / "d2.csv"),
                            "--out-dir", str(run / "d2")],
                           stdout=open(run / "d2.log", "w"), stderr=subprocess.STDOUT) if gpu.exists() else None
+    searched = False
     for name, proc in (("tw", tw), ("d2", d2)):
         if proc is None:
             continue
-        if proc.wait() != 0:
+        searched |= proc.wait() == 0
+        if proc.returncode != 0:
             print(f"[reheat] {name} exited {proc.returncode}, see {run / (name + '.log')}", flush=True)
         out = run / f"{name}.csv"
         if out.exists():
             print(f"[reheat] {name}: saved {store.offer(out, name)}", flush=True)
-    now = time.time()
-    for pid in ids:
-        store.state["reheated"][pid] = now
+    if searched:
+        for pid in ids:
+            store.state["reheated"][pid] = started
 
 
 def main() -> int:
